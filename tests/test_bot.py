@@ -125,8 +125,60 @@ assert "👒 Новый Хокаге чата: Ами!" in out
 bot.set_setting(conn, G2, "mat", "often")
 assert bot.record_message(conn, G2, 8, "Бота", 5, now) == ["🙊 Бота, уже 5 матов за сегодня. Разминаемся?"]
 assert "До ранга 🥷 Генин: ещё 24" in bot.stats_text(conn, G2, 8, now.date())
+# --- swear words, the whole chat, finding a member
+assert bot.swear_words("Бля, ну ты и мудак, хлеб! БЛЯ") == ["бля", "мудак", "бля"]
+G3 = -100888
+day = dt.datetime(2026, 12, 15, 12, 0, tzinfo=TZ)  # Tuesday
+bot.record_message(conn, G3, 1, "Олег Ли", 3, day, ["бля", "бля", "сука"], "Alega_l")
+bot.record_message(conn, G3, 2, "Диана", 1, day, ["бля"], "diana_k63")
+bot.record_message(conn, G3, 2, "Диана", 0, day, [], "diana_k63")
+bot.record_message(conn, G3, 3, "Олеся", 0, day - dt.timedelta(days=1), [], None)
+assert bot.top_swears(conn, G3) == [("бля", 3), ("сука", 1)]
+assert bot.top_swears(conn, G3, 1, limit=1) == [("бля", 2)]
+assert "❤️ Любимый: «бля» (2)" in bot.stats_text(conn, G3, 1, day.date())
+mat = bot.mat_text(conn, G3, day.date())
+assert "🔝 Самые частые:\n1. бля — 3\n2. сука — 1" in mat
+chat = bot.chat_text(conn, G3, day.date())
+assert "Считаю с 14 декабря, участников: 3" in chat
+assert "Сообщений: 4 · сегодня 3 · за неделю 4" in chat and "Матов: 4 · сегодня 4 · за неделю 4" in chat
+assert "Болтун дня: Диана (2)" in chat and "Сквернослов недели: Олег Ли (3)" in chat and "1. бля — 3" in chat
+assert "Пока пусто" in bot.chat_text(conn, -5, day.date())
+assert bot.find_members(conn, G3, "@alega_L") == [(1, "Олег Ли")]
+assert bot.find_members(conn, G3, "@nobody") == []
+assert bot.find_members(conn, G3, "диана") == [(2, "Диана")]
+assert sorted(bot.find_members(conn, G3, "оле")) == [(1, "Олег Ли"), (3, "Олеся")]  # ambiguous
+assert bot.find_members(conn, G3, "Олеся") == [(3, "Олеся")]
+
+# /stats about someone else: by name, @username, reply (also to an anonymous admin's message)
+import asyncio  # noqa: E402
+from types import SimpleNamespace as NS  # noqa: E402
+
+bot.DB_PATH = conn.execute("PRAGMA database_list").fetchone()[2]
+conn.commit()
+
+
+def stats_for(args=(), reply_to=None, entities=()):
+    out = []
+
+    async def reply_text(text, **kw):
+        out.append(text)
+
+    message = NS(sender_chat=None, from_user=NS(id=2, full_name="Диана", is_bot=False), reply_to_message=reply_to, entities=list(entities), reply_text=reply_text)
+    update = NS(effective_message=message, effective_chat=NS(id=G3, type="supergroup"))
+    asyncio.run(bot.stats_cmd(update, NS(args=list(args))))
+    return out[0]
+
+
+assert stats_for().startswith("🥚 Диана")
+assert stats_for(["Олег"]).startswith("🥚 Олег Ли") and stats_for(["@Alega_l"]).startswith("🥚 Олег Ли")
+assert "Нашёл нескольких: Олег Ли, Олеся" in stats_for(["оле"]) and "Не нашёл «Вася»" in stats_for(["Вася"])
+assert stats_for(reply_to=NS(sender_chat=None, from_user=NS(id=3, is_bot=False))).startswith("🥚 Олеся")
+assert "Пока ни одного" in stats_for(reply_to=NS(sender_chat=NS(id=G3), from_user=NS(id=1087968824, is_bot=True)))
+assert stats_for(entities=[NS(type="text_mention", user=NS(id=1))]).startswith("🥚 Олег Ли")
+
 # the old chats table gains the new columns
 old = bot.sqlite3.connect(os.path.join(tempfile.mkdtemp(), "old.db"))
+old.execute("CREATE TABLE members (chat_id INTEGER NOT NULL, user_id INTEGER NOT NULL, name TEXT, messages INTEGER NOT NULL DEFAULT 0, swears INTEGER NOT NULL DEFAULT 0, PRIMARY KEY (chat_id, user_id))")
 old.execute("CREATE TABLE chats (chat_id INTEGER PRIMARY KEY, title TEXT, hokage_id INTEGER, report_week TEXT)")
 old.execute("CREATE TABLE daily (chat_id INTEGER NOT NULL, user_id INTEGER NOT NULL, day TEXT NOT NULL, swears INTEGER NOT NULL DEFAULT 0, PRIMARY KEY (chat_id, user_id, day))")
 old.commit()
@@ -134,6 +186,7 @@ bot.DB_PATH, saved = old.execute("PRAGMA database_list").fetchone()[2], bot.DB_P
 bot.connect().close()
 assert {r[1] for r in old.execute("PRAGMA table_info(chats)")} >= {"pace", "swear_level"}
 assert "messages" in {r[1] for r in old.execute("PRAGMA table_info(daily)")}
+assert "username" in {r[1] for r in old.execute("PRAGMA table_info(members)")}
 bot.DB_PATH = saved
 
 print("ok")
