@@ -1,0 +1,102 @@
+"""Plain-assert tests: .venv/bin/python tests/test_bot.py"""
+
+import datetime as dt
+import os
+import sys
+import tempfile
+
+os.environ["DB_PATH"] = os.path.join(tempfile.mkdtemp(), "test.db")
+sys.path.insert(0, os.path.join(os.path.dirname(__file__), ".."))
+import bot  # noqa: E402
+
+TZ = bot.TZ
+CHAT = -100500
+
+# --- swears: real ones count, innocent look-alikes don't
+swears = [
+    "хуй", "нахуй", "похуй", "хуёво", "хуя", "охуеть", "пизда", "спиздил", "пиздец", "ебать", "заебал", "наебал",
+    "выебываться", "отъебись", "уебок", "ебёт", "долбоёб", "бля", "блять", "блядь", "сука", "суки", "сукин",
+    "мудак", "мудила", "пидор", "гандон", "залупа", "шлюха", "fuck", "blyat", "pizdec",
+]
+for word in swears:
+    assert bot.count_swears(word) == 1, word
+innocent = [
+    "употреблять", "оскорблять", "страхуй", "себе", "небо", "хлеб", "учеба", "сукно", "мудрый", "пиджак", "худой",
+    "хулиган", "хуже", "гребень", "колебаться", "ребенок", "оскорбление", "истребитель", "Себастьян", "потребовать",
+    "застрахуй", "психует", "скребет", "погребать", "ребята", "дебаты", "амеба", "лебедь", "щебень", "бляшка",
+]
+for word in innocent:
+    assert bot.count_swears(word) == 0, word
+assert bot.count_swears("Бля, ну ты и мудак, Сука!") == 3
+assert bot.count_swears("ЁБАНЫЙ стыд") == 1
+assert bot.count_swears(None) == 0 and bot.count_swears("") == 0
+
+# --- ranks
+assert bot.rank_for(0) == ("🥚", "Академия") and bot.rank_for(49)[1] == "Академия"
+assert bot.rank_for(50)[1] == "Генин" and bot.rank_for(300)[1] == "Чунин" and bot.rank_for(99999)[1] == "АНБУ"
+assert bot.next_rank(10) == ("🥷 Генин", 40) and bot.next_rank(5000) is None
+assert bot.plural(1, "мат", "мата", "матов") == "мат" and bot.plural(3, "мат", "мата", "матов") == "мата"
+assert bot.plural(11, "мат", "мата", "матов") == "матов" and bot.plural(25, "мат", "мата", "матов") == "матов"
+
+# --- counting
+conn = bot.connect()
+now = dt.datetime(2026, 12, 14, 12, 0, tzinfo=TZ)  # Monday
+out = []
+for _ in range(49):
+    out += bot.record_message(conn, CHAT, 1, "Олег", 0, now)
+assert out == []
+out = bot.record_message(conn, CHAT, 1, "Олег", 0, now)
+assert out == ["🎉 Олег теперь 🥷 Генин! (50 сообщений)"], out
+
+# swear milestones fire once, also when one message jumps past them
+out = bot.record_message(conn, CHAT, 2, "Дима", 9, now)
+assert out == []
+out = bot.record_message(conn, CHAT, 2, "Дима", 2, now)
+assert len(out) == 1 and "10 матов" in out[0]
+assert bot.record_message(conn, CHAT, 2, "Дима", 1, now) == []
+assert conn.execute("SELECT swears FROM daily WHERE user_id = 2").fetchone() == (12,)
+# a new day starts from zero
+tomorrow = now + dt.timedelta(days=1)
+assert bot.record_message(conn, CHAT, 2, "Дима", 9, tomorrow) == []
+
+# Hokage: nobody below 100, then the most active, handed over when overtaken
+for _ in range(49):
+    out = bot.record_message(conn, CHAT, 1, "Олег", 0, now)
+assert not any("Хокаге" in t for t in out)
+out = bot.record_message(conn, CHAT, 1, "Олег", 0, now)  # 100th
+assert out == ["👒 Новый Хокаге деревни: Олег!"], out
+assert bot.title_of(conn, CHAT, 1, 100) == bot.HOKAGE
+for _ in range(96):  # Дима had 4, now 100: a tie doesn't take the title
+    out = bot.record_message(conn, CHAT, 2, "Дима", 0, now)
+assert not any("Хокаге" in t for t in out)
+out = bot.record_message(conn, CHAT, 2, "Дима", 0, now)  # 101 > 100
+assert "👒 Новый Хокаге деревни: Дима! Предыдущий Хокаге: Олег." in out, out
+assert bot.title_of(conn, CHAT, 1, 100) == ("🥷", "Генин")
+
+# --- texts
+stats = bot.stats_text(conn, CHAT, 1, now.date())
+assert "Олег — Генин" in stats and "Сообщений: 100 (за неделю 100)" in stats and "До ранга ⚔️ Чунин: ещё 200" in stats
+assert "Место в чате: 2 из 2" in stats
+assert "Пока ни одного" in bot.stats_text(conn, CHAT, 999, now.date())
+top = bot.top_text(conn, CHAT)
+assert top.index("Дима") < top.index("Олег") and "👒 Дима" in top
+mat = bot.mat_text(conn, CHAT, now.date())
+week_part, total_part = mat.split("За всё время")
+assert "1. Дима — 21" in week_part and "1. Дима — 21" in total_part
+assert "культурная" in bot.mat_text(conn, -1, now.date())
+
+# --- weekly report: Sunday from 20:00, once
+sunday = dt.datetime(2026, 12, 20, 19, 59, tzinfo=TZ)
+assert bot.due_reports(conn, sunday) == []
+assert bot.due_reports(conn, now) == []  # Monday
+sunday = sunday.replace(minute=0, hour=20)
+reports = bot.due_reports(conn, sunday)
+assert len(reports) == 1 and reports[0][0] == CHAT
+text = reports[0][1]
+assert "🥇 Дима — 101" in text and "🥈 Олег — 100" in text, text
+assert "Сквернослов недели: Дима — 21 мат" in text and "Ни одного мата: Олег" in text and "Хокаге деревни: Дима" in text
+bot.mark_reported(conn, CHAT, bot.week_key(sunday.date()))
+assert bot.due_reports(conn, sunday) == []
+assert bot.weekly_report(conn, CHAT, "2000-W01") is None
+
+print("ok")
