@@ -83,7 +83,7 @@ assert top.index("Дима") < top.index("Олег") and "👒 Дима" in top
 mat = bot.mat_text(conn, CHAT, now.date())
 week_part, total_part = mat.split("За всё время")
 assert "1. Дима — 21" in week_part and "1. Дима — 21" in total_part
-assert "культурная" in bot.mat_text(conn, -1, now.date())
+assert "культурный" in bot.mat_text(conn, -1, now.date())
 
 # --- weekly report: Sunday from 20:00, once
 sunday = dt.datetime(2026, 12, 20, 19, 59, tzinfo=TZ)
