@@ -99,4 +99,35 @@ bot.mark_reported(conn, CHAT, bot.week_key(sunday.date()))
 assert bot.due_reports(conn, sunday) == []
 assert bot.weekly_report(conn, CHAT, "2000-W01") is None
 
+# --- settings
+G2 = -100777
+assert bot.chat_settings(conn, G2) == ("normal", "normal")
+text, markup = bot.settings_view(conn, G2)
+assert "Генин 50 · Чунин 300 · Джонин 1000 · АНБУ 3000 · Хокаге от 100" in text and "на 10, 25, 50, 100 матах" in text
+assert [b.text for b in markup.inline_keyboard[1]] == ["⚡ Быстро", "✅ 🚶 Обычно", "🐢 Медленно"]
+assert not bot.set_setting(conn, G2, "pace", "warp") and not bot.set_setting(conn, G2, "nope", "fast")
+assert bot.set_setting(conn, G2, "pace", "fast") and bot.set_setting(conn, G2, "mat", "off")
+text, markup = bot.settings_view(conn, G2)
+assert "Генин 25 · Чунин 150" in text and "Хокаге от 50" in text and "молчит" in text
+assert markup.inline_keyboard[3][0].text == "✅ 🔇 Выкл"
+# fast pace: Генин at 25 and Хокаге from 50; swear comments off
+out = []
+for _ in range(25):
+    out += bot.record_message(conn, G2, 7, "Ами", 30, now)
+assert out == ["🎉 Ами теперь 🥷 Генин! (25 сообщений)"], out
+for _ in range(25):
+    out = bot.record_message(conn, G2, 7, "Ами", 0, now)
+assert "👒 Новый Хокаге деревни: Ами!" in out
+bot.set_setting(conn, G2, "mat", "often")
+assert bot.record_message(conn, G2, 8, "Бота", 5, now) == ["🙊 Бота, уже 5 матов за сегодня. Разминаемся?"]
+assert "До ранга 🥷 Генин: ещё 24" in bot.stats_text(conn, G2, 8, now.date())
+# the old chats table gains the new columns
+old = bot.sqlite3.connect(os.path.join(tempfile.mkdtemp(), "old.db"))
+old.execute("CREATE TABLE chats (chat_id INTEGER PRIMARY KEY, title TEXT, hokage_id INTEGER, report_week TEXT)")
+old.commit()
+bot.DB_PATH, saved = old.execute("PRAGMA database_list").fetchone()[2], bot.DB_PATH
+bot.connect().close()
+assert {r[1] for r in old.execute("PRAGMA table_info(chats)")} >= {"pace", "swear_level"}
+bot.DB_PATH = saved
+
 print("ok")

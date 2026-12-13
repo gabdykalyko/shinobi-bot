@@ -25,6 +25,7 @@ from telegram.constants import ChatMemberStatus, ChatType, ParseMode
 from telegram.error import TelegramError
 from telegram.ext import (
     Application,
+    CallbackQueryHandler,
     ChatMemberHandler,
     CommandHandler,
     ContextTypes,
@@ -52,11 +53,26 @@ RANKS = [  # (messages needed, emoji, title)
 HOKAGE = ("👒", "Хокаге")
 
 SWEAR_DAY_MILESTONES = {
+    5: "🙊 {name}, уже 5 матов за сегодня. Разминаемся?",
     10: "🧼 {name}, уже 10 матов за сегодня. Мыло принести?",
     25: "🤬 {name}: 25 матов за день. Хокаге смотрит на тебя с осуждением.",
     50: "🔥 {name}, 50 матов за день! Это уже запретная техника.",
     100: "☠️ {name}: 100 матов за день. Легенда. Записываем в свиток.",
 }
+
+# Group settings: presets, so nobody has to type numbers.
+PACES = {  # rank thresholds multiplied by
+    "fast": ("⚡ Быстро", 0.5),
+    "normal": ("🚶 Обычно", 1.0),
+    "slow": ("🐢 Медленно", 2.0),
+}
+SWEAR_LEVELS = {  # daily swear counts the bot comments on
+    "off": ("🔇 Выкл", ()),
+    "rare": ("Редко", (25, 100)),
+    "normal": ("Обычно", (10, 25, 50, 100)),
+    "often": ("Часто", (5, 10, 25, 50, 100)),
+}
+DEFAULT_PACE, DEFAULT_SWEARS = "normal", "normal"
 
 
 WELCOME = (
@@ -64,7 +80,8 @@ WELCOME = (
     "• Ранги за активность: 🥚 Академия → 🥷 Генин (50) → ⚔️ Чунин (300) → 🎖 Джонин (1000) → 🎭 АНБУ (3000). "
     "Самый активный в чате — 👒 Хокаге.\n"
     "• Матометр: считаю маты, по воскресеньям в 20:00 подвожу итоги недели.\n\n"
-    "Команды: /stats — моя статистика (ответом на сообщение — чужая), /top — рейтинг, /mat — матометр.\n\n"
+    "Команды: /stats — моя статистика (ответом на сообщение — чужая), /top — рейтинг, /mat — матометр, "
+    "/settings — настройки для админов.\n\n"
     "🔒 Тексты сообщений я не храню, только счётчики. Считаю с этого момента: историю чата я не вижу."
 )
 CANT_READ = (
@@ -80,6 +97,7 @@ GROUP_COMMANDS = [
     BotCommand("stats", "Моя статистика"),
     BotCommand("top", "Рейтинг чата"),
     BotCommand("mat", "Матометр"),
+    BotCommand("settings", "Настройки (для админов)"),
     BotCommand("help", "Что я умею"),
 ]
 
@@ -120,19 +138,23 @@ def count_swears(text: str | None) -> int:
 # --- ranks -------------------------------------------------------------------
 
 
-def rank_for(messages: int) -> tuple[str, str]:
+def scaled(need: int, scale: float) -> int:
+    return round(need * scale)
+
+
+def rank_for(messages: int, scale: float = 1.0) -> tuple[str, str]:
     emoji, title = RANKS[0][1:]
     for need, e, t in RANKS:
-        if messages >= need:
+        if messages >= scaled(need, scale):
             emoji, title = e, t
     return emoji, title
 
 
-def next_rank(messages: int) -> tuple[str, int] | None:
+def next_rank(messages: int, scale: float = 1.0) -> tuple[str, int] | None:
     """(title of the next rank, messages still needed), or None at the top."""
     for need, emoji, title in RANKS:
-        if messages < need:
-            return f"{emoji} {title}", need - messages
+        if messages < scaled(need, scale):
+            return f"{emoji} {title}", scaled(need, scale) - messages
     return None
 
 
@@ -179,10 +201,14 @@ def connect() -> sqlite3.Connection:
             PRIMARY KEY (chat_id, user_id, day)
         );
         CREATE TABLE IF NOT EXISTS chats (
-            chat_id INTEGER PRIMARY KEY, title TEXT, hokage_id INTEGER, report_week TEXT
+            chat_id INTEGER PRIMARY KEY, title TEXT, hokage_id INTEGER, report_week TEXT, pace TEXT, swear_level TEXT
         );
         """
     )
+    have = {row[1] for row in conn.execute("PRAGMA table_info(chats)")}
+    for column in ("pace", "swear_level"):
+        if column not in have:
+            conn.execute(f"ALTER TABLE chats ADD COLUMN {column} TEXT")
     return conn
 
 
@@ -201,6 +227,64 @@ def remember_chat(conn: sqlite3.Connection, chat_id: int, title: str | None) -> 
         "INSERT INTO chats (chat_id, title) VALUES (?, ?) ON CONFLICT (chat_id) DO UPDATE SET title = excluded.title",
         (chat_id, title),
     )
+
+
+def chat_settings(conn: sqlite3.Connection, chat_id: int) -> tuple[str, str]:
+    """(pace, swear level) of a chat; unknown or unset values fall back to the defaults."""
+    row = conn.execute("SELECT pace, swear_level FROM chats WHERE chat_id = ?", (chat_id,)).fetchone() or (None, None)
+    pace = row[0] if row[0] in PACES else DEFAULT_PACE
+    swears = row[1] if row[1] in SWEAR_LEVELS else DEFAULT_SWEARS
+    return pace, swears
+
+
+def set_setting(conn: sqlite3.Connection, chat_id: int, key: str, value: str) -> bool:
+    column = {"pace": "pace", "mat": "swear_level"}.get(key)
+    allowed = PACES if key == "pace" else SWEAR_LEVELS
+    if not column or value not in allowed:
+        return False
+    conn.execute(
+        f"INSERT INTO chats (chat_id, {column}) VALUES (?, ?) ON CONFLICT (chat_id) DO UPDATE SET {column} = excluded.{column}",
+        (chat_id, value),
+    )
+    return True
+
+
+def scale_of(conn: sqlite3.Connection, chat_id: int) -> float:
+    return PACES[chat_settings(conn, chat_id)[0]][1]
+
+
+def settings_view(conn: sqlite3.Connection, chat_id: int) -> tuple[str, InlineKeyboardMarkup]:
+    pace, swears = chat_settings(conn, chat_id)
+    scale = PACES[pace][1]
+    ranks = " · ".join(f"{title} {scaled(need, scale)}" for need, _, title in RANKS[1:])
+    levels = SWEAR_LEVELS[swears][1]
+    lines = [
+        "⚙️ Настройки",
+        "",
+        f"🥷 Скорость рангов: {PACES[pace][0]}",
+        f"{ranks} · Хокаге от {scaled(HOKAGE_MIN, scale)}",
+        "",
+        f"🤬 Реплики про маты: {SWEAR_LEVELS[swears][0]}",
+        f"на {', '.join(map(str, levels))} матах за день" if levels else "бот молчит, но маты считает",
+        "",
+        "Менять могут админы группы.",
+    ]
+
+    def row(key: str, options: dict, current: str) -> list[InlineKeyboardButton]:
+        return [
+            InlineKeyboardButton(("✅ " if value == current else "") + label, callback_data=f"s:{key}:{value}")
+            for value, (label, _) in options.items()
+        ]
+
+    markup = InlineKeyboardMarkup(
+        [
+            [InlineKeyboardButton("🥷 Скорость рангов:", callback_data="s:noop")],
+            row("pace", PACES, pace),
+            [InlineKeyboardButton("🤬 Реплики про маты:", callback_data="s:noop")],
+            row("mat", SWEAR_LEVELS, swears),
+        ]
+    )
+    return "\n".join(lines), markup
 
 
 # --- counting ----------------------------------------------------------------
@@ -224,9 +308,11 @@ def record_message(conn: sqlite3.Connection, chat_id: int, user_id: int, name: s
     )
     after = before + 1
     out = []
+    pace, swear_level = chat_settings(conn, chat_id)
+    scale = PACES[pace][1]
 
-    if rank_for(after) != rank_for(before):
-        emoji, title = rank_for(after)
+    if rank_for(after, scale) != rank_for(before, scale):
+        emoji, title = rank_for(after, scale)
         out.append(f"🎉 {esc(name)} теперь {emoji} {title}! ({after} {plural(after, 'сообщение', 'сообщения', 'сообщений')})")
 
     if swears:
@@ -239,11 +325,11 @@ def record_message(conn: sqlite3.Connection, chat_id: int, user_id: int, name: s
                ON CONFLICT (chat_id, user_id, day) DO UPDATE SET swears = swears + excluded.swears""",
             (chat_id, user_id, day, swears),
         )
-        for milestone, text in SWEAR_DAY_MILESTONES.items():
+        for milestone in SWEAR_LEVELS[swear_level][1]:
             if today_before < milestone <= today_before + swears:
-                out.append(text.format(name=esc(name)))
+                out.append(SWEAR_DAY_MILESTONES[milestone].format(name=esc(name)))
 
-    if after >= HOKAGE_MIN:
+    if after >= scaled(HOKAGE_MIN, scale):
         chat = conn.execute("SELECT hokage_id FROM chats WHERE chat_id = ?", (chat_id,)).fetchone()
         current = chat[0] if chat else None
         if current != user_id:
@@ -266,7 +352,7 @@ def title_of(conn: sqlite3.Connection, chat_id: int, user_id: int, messages: int
     row = conn.execute("SELECT hokage_id FROM chats WHERE chat_id = ?", (chat_id,)).fetchone()
     if row and row[0] == user_id:
         return HOKAGE
-    return rank_for(messages)
+    return rank_for(messages, scale_of(conn, chat_id))
 
 
 def stats_text(conn: sqlite3.Connection, chat_id: int, user_id: int, today: dt.date) -> str:
@@ -281,7 +367,7 @@ def stats_text(conn: sqlite3.Connection, chat_id: int, user_id: int, today: dt.d
         "SELECT messages, swears FROM weekly WHERE chat_id = ? AND user_id = ? AND week = ?", (chat_id, user_id, week_key(today))
     ).fetchone() or (0, 0)
     lines = [f"{emoji} {esc(name)} — {title}", f"💬 Сообщений: {messages} (за неделю {week[0]})"]
-    nxt = next_rank(messages)
+    nxt = next_rank(messages, scale_of(conn, chat_id))
     if nxt:
         lines.append(f"⬆️ До ранга {nxt[0]}: ещё {nxt[1]}")
     lines.append(f"🤬 Матов: {swears} (за неделю {week[1]})")
@@ -453,6 +539,50 @@ async def mat_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     await reply(update, text)
 
 
+async def settings_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    if not is_group(update):
+        await reply(update, PRIVATE_HELP)
+        return
+    with db() as conn:
+        text, markup = settings_view(conn, update.effective_chat.id)
+    await reply(update, text, reply_markup=markup)
+
+
+NOT_ADMIN = (
+    "Менять настройки могут только админы группы.\n\n"
+    "Если вы админ и пишете анонимно, Telegram скрывает это от меня: "
+    "сделайте меня админом группы (права можно не давать)."
+)
+
+
+async def is_admin(bot, chat_id: int, user_id: int) -> bool:
+    try:
+        member = await bot.get_chat_member(chat_id, user_id)
+    except TelegramError:
+        return False
+    return member.status in (ChatMemberStatus.ADMINISTRATOR, ChatMemberStatus.OWNER)
+
+
+async def settings_button(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    query = update.callback_query
+    parts = (query.data or "").split(":")
+    if len(parts) != 3:
+        await query.answer()
+        return
+    _, key, value = parts
+    chat_id = query.message.chat.id
+    if not await is_admin(context.bot, chat_id, query.from_user.id):
+        await query.answer(NOT_ADMIN, show_alert=True)
+        return
+    with db() as conn:
+        changed = set_setting(conn, chat_id, key, value)
+        text, markup = settings_view(conn, chat_id)
+    await query.answer("Сохранил ✅" if changed else None)
+    if changed:
+        with contextlib.suppress(TelegramError):  # "message is not modified" when the same option is tapped again
+            await query.edit_message_text(text, parse_mode=ParseMode.HTML, reply_markup=markup)
+
+
 async def membership(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     change = update.my_chat_member
     chat = change.chat
@@ -505,11 +635,13 @@ def main() -> None:
     app.add_handler(CommandHandler("stats", stats_cmd))
     app.add_handler(CommandHandler("top", top_cmd))
     app.add_handler(CommandHandler("mat", mat_cmd))
+    app.add_handler(CommandHandler("settings", settings_cmd))
+    app.add_handler(CallbackQueryHandler(settings_button, pattern=r"^s:"))
     app.add_handler(ChatMemberHandler(membership, ChatMemberHandler.MY_CHAT_MEMBER))
     app.add_handler(MessageHandler(filters.StatusUpdate.MIGRATE, migrate_chat))
     app.add_handler(MessageHandler(filters.ChatType.GROUPS & ~filters.COMMAND & ~filters.StatusUpdate.ALL, on_message))
     app.job_queue.run_repeating(tick, interval=60, first=5)
-    app.run_polling(allowed_updates=["message", "my_chat_member"])
+    app.run_polling(allowed_updates=["message", "callback_query", "my_chat_member"])
 
 
 if __name__ == "__main__":
