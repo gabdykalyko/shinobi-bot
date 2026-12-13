@@ -197,7 +197,7 @@ def connect() -> sqlite3.Connection:
         );
         CREATE TABLE IF NOT EXISTS daily (
             chat_id INTEGER NOT NULL, user_id INTEGER NOT NULL, day TEXT NOT NULL,
-            swears INTEGER NOT NULL DEFAULT 0,
+            swears INTEGER NOT NULL DEFAULT 0, messages INTEGER NOT NULL DEFAULT 0,
             PRIMARY KEY (chat_id, user_id, day)
         );
         CREATE TABLE IF NOT EXISTS chats (
@@ -209,6 +209,8 @@ def connect() -> sqlite3.Connection:
     for column in ("pace", "swear_level"):
         if column not in have:
             conn.execute(f"ALTER TABLE chats ADD COLUMN {column} TEXT")
+    if "messages" not in {row[1] for row in conn.execute("PRAGMA table_info(daily)")}:
+        conn.execute("ALTER TABLE daily ADD COLUMN messages INTEGER NOT NULL DEFAULT 0")
     return conn
 
 
@@ -315,16 +317,16 @@ def record_message(conn: sqlite3.Connection, chat_id: int, user_id: int, name: s
         emoji, title = rank_for(after, scale)
         out.append(f"🎉 {esc(name)} теперь {emoji} {title}! ({after} {plural(after, 'сообщение', 'сообщения', 'сообщений')})")
 
+    today_before = conn.execute(
+        "SELECT swears FROM daily WHERE chat_id = ? AND user_id = ? AND day = ?", (chat_id, user_id, day)
+    ).fetchone()
+    today_before = today_before[0] if today_before else 0
+    conn.execute(
+        """INSERT INTO daily (chat_id, user_id, day, swears, messages) VALUES (?, ?, ?, ?, 1)
+           ON CONFLICT (chat_id, user_id, day) DO UPDATE SET swears = swears + excluded.swears, messages = messages + 1""",
+        (chat_id, user_id, day, swears),
+    )
     if swears:
-        today_before = conn.execute(
-            "SELECT swears FROM daily WHERE chat_id = ? AND user_id = ? AND day = ?", (chat_id, user_id, day)
-        ).fetchone()
-        today_before = today_before[0] if today_before else 0
-        conn.execute(
-            """INSERT INTO daily (chat_id, user_id, day, swears) VALUES (?, ?, ?, ?)
-               ON CONFLICT (chat_id, user_id, day) DO UPDATE SET swears = swears + excluded.swears""",
-            (chat_id, user_id, day, swears),
-        )
         for milestone in SWEAR_LEVELS[swear_level][1]:
             if today_before < milestone <= today_before + swears:
                 out.append(SWEAR_DAY_MILESTONES[milestone].format(name=esc(name)))
@@ -361,30 +363,49 @@ def stats_text(conn: sqlite3.Connection, chat_id: int, user_id: int, today: dt.d
         return "Пока ни одного сообщения не насчитал. Пишите в чат, и ранг пойдёт вверх 🥷"
     name, messages, swears = row
     emoji, title = title_of(conn, chat_id, user_id, messages)
-    place = conn.execute("SELECT COUNT(*) FROM members WHERE chat_id = ? AND messages > ?", (chat_id, messages)).fetchone()[0] + 1
     total = conn.execute("SELECT COUNT(*) FROM members WHERE chat_id = ?", (chat_id,)).fetchone()[0]
+    place = conn.execute("SELECT COUNT(*) FROM members WHERE chat_id = ? AND messages > ?", (chat_id, messages)).fetchone()[0] + 1
+    swear_place = conn.execute("SELECT COUNT(*) FROM members WHERE chat_id = ? AND swears > ?", (chat_id, swears)).fetchone()[0] + 1
     week = conn.execute(
         "SELECT messages, swears FROM weekly WHERE chat_id = ? AND user_id = ? AND week = ?", (chat_id, user_id, week_key(today))
     ).fetchone() or (0, 0)
-    lines = [f"{emoji} {esc(name)} — {title}", f"💬 Сообщений: {messages} (за неделю {week[0]})"]
+    day = conn.execute(
+        "SELECT messages, swears FROM daily WHERE chat_id = ? AND user_id = ? AND day = ?", (chat_id, user_id, today.isoformat())
+    ).fetchone() or (0, 0)
+
+    lines = [f"{emoji} {esc(name)} — {title}"]
     nxt = next_rank(messages, scale_of(conn, chat_id))
     if nxt:
         lines.append(f"⬆️ До ранга {nxt[0]}: ещё {nxt[1]}")
-    lines.append(f"🤬 Матов: {swears} (за неделю {week[1]})")
-    lines.append(f"🏆 Место в чате: {place} из {total}")
+    lines += [
+        "",
+        f"💬 Сообщений: {messages}",
+        f"сегодня {day[0]} · за неделю {week[0]}",
+        f"🏆 Место по сообщениям: {place} из {total}",
+        "",
+        f"🤬 Матов: {swears}",
+        f"сегодня {day[1]} · за неделю {week[1]}",
+    ]
+    if swears:
+        lines.append(f"🥇 Место по матам: {swear_place} из {total}")
+        every = max(1, round(messages / swears))
+        lines.append("📈 Мат почти в каждом сообщении" if every == 1 else f"📈 Мат примерно в каждом {every}-м сообщении")
+    else:
+        lines.append("😇 Ни одного мата — святой шиноби")
     return "\n".join(lines)
 
 
 def top_text(conn: sqlite3.Connection, chat_id: int) -> str:
     rows = conn.execute(
-        "SELECT user_id, name, messages FROM members WHERE chat_id = ? ORDER BY messages DESC, name LIMIT 15", (chat_id,)
+        "SELECT user_id, name, messages, swears FROM members WHERE chat_id = ? ORDER BY messages DESC, name LIMIT 15", (chat_id,)
     ).fetchall()
     if not rows:
         return "Пока пусто: я считаю сообщения с момента, как меня добавили."
-    lines = ["🏯 Рейтинг чата\n"]
-    for i, (user_id, name, messages) in enumerate(rows, 1):
+    lines = ["🏯 Рейтинг чата", "💬 сообщения · 🤬 маты", ""]
+    for i, (user_id, name, messages, swears) in enumerate(rows, 1):
         emoji, title = title_of(conn, chat_id, user_id, messages)
-        lines.append(f"{i}. {emoji} {esc(name)} — {messages} · {title}")
+        lines.append(f"{i}. {emoji} {esc(name)} — 💬 {messages} · 🤬 {swears}")
+    lines += ["", "Подробно про себя — /stats, рейтинг по матам — /mat"]
     return "\n".join(lines)
 
 

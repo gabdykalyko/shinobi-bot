@@ -75,11 +75,15 @@ assert bot.title_of(conn, CHAT, 1, 100) == ("🥷", "Генин")
 
 # --- texts
 stats = bot.stats_text(conn, CHAT, 1, now.date())
-assert "Олег — Генин" in stats and "Сообщений: 100 (за неделю 100)" in stats and "До ранга ⚔️ Чунин: ещё 200" in stats
-assert "Место в чате: 2 из 2" in stats
+assert "Олег — Генин" in stats and "Сообщений: 100\nсегодня 100 · за неделю 100" in stats and "До ранга ⚔️ Чунин: ещё 200" in stats
+assert "Место по сообщениям: 2 из 2" in stats and "Матов: 0" in stats and "святой" in stats and "Место по матам" not in stats
+stats = bot.stats_text(conn, CHAT, 2, now.date())
+assert "👒 Дима — Хокаге" in stats and "Место по сообщениям: 1 из 2" in stats
+assert "Матов: 21\nсегодня 12 · за неделю 21" in stats and "Место по матам: 1 из 2" in stats
+assert "Мат примерно в каждом 5-м сообщении" in stats, stats
 assert "Пока ни одного" in bot.stats_text(conn, CHAT, 999, now.date())
 top = bot.top_text(conn, CHAT)
-assert top.index("Дима") < top.index("Олег") and "👒 Дима" in top
+assert top.index("Дима") < top.index("Олег") and "1. 👒 Дима — 💬 101 · 🤬 21" in top and "2. 🥷 Олег — 💬 100 · 🤬 0" in top
 mat = bot.mat_text(conn, CHAT, now.date())
 week_part, total_part = mat.split("За всё время")
 assert "1. Дима — 21" in week_part and "1. Дима — 21" in total_part
@@ -124,10 +128,12 @@ assert "До ранга 🥷 Генин: ещё 24" in bot.stats_text(conn, G2, 
 # the old chats table gains the new columns
 old = bot.sqlite3.connect(os.path.join(tempfile.mkdtemp(), "old.db"))
 old.execute("CREATE TABLE chats (chat_id INTEGER PRIMARY KEY, title TEXT, hokage_id INTEGER, report_week TEXT)")
+old.execute("CREATE TABLE daily (chat_id INTEGER NOT NULL, user_id INTEGER NOT NULL, day TEXT NOT NULL, swears INTEGER NOT NULL DEFAULT 0, PRIMARY KEY (chat_id, user_id, day))")
 old.commit()
 bot.DB_PATH, saved = old.execute("PRAGMA database_list").fetchone()[2], bot.DB_PATH
 bot.connect().close()
 assert {r[1] for r in old.execute("PRAGMA table_info(chats)")} >= {"pace", "swear_level"}
+assert "messages" in {r[1] for r in old.execute("PRAGMA table_info(daily)")}
 bot.DB_PATH = saved
 
 print("ok")
