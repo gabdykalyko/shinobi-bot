@@ -64,13 +64,13 @@ for _ in range(49):
     out = bot.record_message(conn, CHAT, 1, "Олег", 0, now)
 assert not any("Хокаге" in t for t in out)
 out = bot.record_message(conn, CHAT, 1, "Олег", 0, now)  # 100th
-assert out == ["👒 Новый Хокаге деревни: Олег!"], out
+assert out == ["👒 Новый Хокаге чата: Олег!"], out
 assert bot.title_of(conn, CHAT, 1, 100) == bot.HOKAGE
 for _ in range(96):  # Дима had 4, now 100: a tie doesn't take the title
     out = bot.record_message(conn, CHAT, 2, "Дима", 0, now)
 assert not any("Хокаге" in t for t in out)
 out = bot.record_message(conn, CHAT, 2, "Дима", 0, now)  # 101 > 100
-assert "👒 Новый Хокаге деревни: Дима! Предыдущий Хокаге: Олег." in out, out
+assert "👒 Новый Хокаге чата: Дима! Предыдущий Хокаге: Олег." in out, out
 assert bot.title_of(conn, CHAT, 1, 100) == ("🥷", "Генин")
 
 # --- texts
@@ -94,7 +94,7 @@ reports = bot.due_reports(conn, sunday)
 assert len(reports) == 1 and reports[0][0] == CHAT
 text = reports[0][1]
 assert "🥇 Дима — 101" in text and "🥈 Олег — 100" in text, text
-assert "Сквернослов недели: Дима — 21 мат" in text and "Ни одного мата: Олег" in text and "Хокаге деревни: Дима" in text
+assert "Сквернослов недели: Дима — 21 мат" in text and "Ни одного мата: Олег" in text and "Хокаге чата: Дима" in text
 bot.mark_reported(conn, CHAT, bot.week_key(sunday.date()))
 assert bot.due_reports(conn, sunday) == []
 assert bot.weekly_report(conn, CHAT, "2000-W01") is None
@@ -117,7 +117,7 @@ for _ in range(25):
 assert out == ["🎉 Ами теперь 🥷 Генин! (25 сообщений)"], out
 for _ in range(25):
     out = bot.record_message(conn, G2, 7, "Ами", 0, now)
-assert "👒 Новый Хокаге деревни: Ами!" in out
+assert "👒 Новый Хокаге чата: Ами!" in out
 bot.set_setting(conn, G2, "mat", "often")
 assert bot.record_message(conn, G2, 8, "Бота", 5, now) == ["🙊 Бота, уже 5 матов за сегодня. Разминаемся?"]
 assert "До ранга 🥷 Генин: ещё 24" in bot.stats_text(conn, G2, 8, now.date())

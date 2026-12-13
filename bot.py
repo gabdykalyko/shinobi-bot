@@ -76,7 +76,7 @@ DEFAULT_PACE, DEFAULT_SWEARS = "normal", "normal"
 
 
 WELCOME = (
-    "🥷 Привет, деревня! Теперь я веду статистику чата:\n\n"
+    "🥷 Всем привет, шиноби! Теперь я веду статистику чата:\n\n"
     "• Ранги за активность: 🥚 Академия → 🥷 Генин (50) → ⚔️ Чунин (300) → 🎖 Джонин (1000) → 🎭 АНБУ (3000). "
     "Самый активный в чате — 👒 Хокаге.\n"
     "• Матометр: считаю маты, по воскресеньям в 20:00 подвожу итоги недели.\n\n"
@@ -341,7 +341,7 @@ def record_message(conn: sqlite3.Connection, chat_id: int, user_id: int, name: s
                     "INSERT INTO chats (chat_id, hokage_id) VALUES (?, ?) ON CONFLICT (chat_id) DO UPDATE SET hokage_id = excluded.hokage_id",
                     (chat_id, user_id),
                 )
-                text = f"👒 Новый Хокаге деревни: {esc(name)}!"
+                text = f"👒 Новый Хокаге чата: {esc(name)}!"
                 if holder:
                     text += f" Предыдущий Хокаге: {esc(holder[0])}."
                 out.append(text)
@@ -381,7 +381,7 @@ def top_text(conn: sqlite3.Connection, chat_id: int) -> str:
     ).fetchall()
     if not rows:
         return "Пока пусто: я считаю сообщения с момента, как меня добавили."
-    lines = ["🏯 Рейтинг деревни\n"]
+    lines = ["🏯 Рейтинг чата\n"]
     for i, (user_id, name, messages) in enumerate(rows, 1):
         emoji, title = title_of(conn, chat_id, user_id, messages)
         lines.append(f"{i}. {emoji} {esc(name)} — {messages} · {title}")
@@ -398,7 +398,7 @@ def mat_text(conn: sqlite3.Connection, chat_id: int, today: dt.date) -> str:
         "SELECT name, swears FROM members WHERE chat_id = ? AND swears > 0 ORDER BY swears DESC, name LIMIT 10", (chat_id,)
     ).fetchall()
     if not total:
-        return "🤬 Матометр: пока ни одного мата. Подозрительно культурная деревня 😇"
+        return "🤬 Матометр: пока ни одного мата. Подозрительно культурный чат 😇"
     lines = ["🤬 Матометр", "", "За неделю:"]
     lines += [f"{i}. {esc(n)} — {s}" for i, (n, s) in enumerate(week, 1)] or ["никто 😇"]
     lines += ["", "За всё время:"]
@@ -428,7 +428,7 @@ def weekly_report(conn: sqlite3.Connection, chat_id: int, week: str) -> str | No
         (chat_id,),
     ).fetchone()
     if chat:
-        lines += ["", f"👒 Хокаге деревни: {esc(chat[0])} ({chat[1]} {plural(chat[1], 'сообщение', 'сообщения', 'сообщений')})"]
+        lines += ["", f"👒 Хокаге чата: {esc(chat[0])} ({chat[1]} {plural(chat[1], 'сообщение', 'сообщения', 'сообщений')})"]
     return "\n".join(lines)
 
 
