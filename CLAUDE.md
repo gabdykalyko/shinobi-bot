@@ -1,0 +1,28 @@
+# shinobi-bot
+
+Telegram-бот-«ниндзя»: считает сообщения и маты участников группы, выдаёт ранги (до Хокаге), статистику (/stats, /top, /mat, /chat) и итоги недели по воскресеньям.
+
+## Стек
+Python 3.13, python-telegram-bot[job-queue] 22.x (polling), SQLite (`DB_PATH`, в Docker `/data/shinobi.db`), sentry-sdk (`SENTRY_DSN`, пусто — выключен). Один файл `bot.py`.
+
+## Запуск
+```sh
+python -m venv .venv && . .venv/bin/activate
+pip install -r requirements-dev.txt
+TELEGRAM_BOT_TOKEN=... python bot.py
+```
+
+## Тесты и линт
+```sh
+ruff check . && ruff format --check . && pytest
+```
+`tests/test_bot.py` — скрипт с assert'ами на уровне модуля (поддельный Telegram, временная БД); pytest импортирует его и считает одним тестом. Хендлеры вызываются напрямую на фейках.
+
+## Деплой
+Coolify на hokage, автодеплой при пуше в `main`, Dockerfile, volume `*-shinobi-data` на `/data` (SQLite). Не терять volume. Проверка: `ssh hokage docker ps` (контейнер с `*-shinobi-data`), логи — polling без ошибок; Conflict в первые секунды — это перекрытие со старым контейнером.
+
+## Процесс
+Только через PR: ветка → CI (ruff, pytest, docker build) зелёный → squash-merge. В `main` напрямую не пушим. Dependabot — раз в неделю, группами.
+
+## Ресурсы
+Деплой только через Dockerfile (без compose): целевой лимит памяти 128m (в Coolify: Resources → Memory limit).
