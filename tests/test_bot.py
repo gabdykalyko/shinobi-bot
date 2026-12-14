@@ -14,16 +14,72 @@ CHAT = -100500
 
 # --- swears: real ones count, innocent look-alikes don't
 swears = [
-    "хуй", "нахуй", "похуй", "хуёво", "хуя", "охуеть", "пизда", "спиздил", "пиздец", "ебать", "заебал", "наебал",
-    "выебываться", "отъебись", "уебок", "ебёт", "долбоёб", "бля", "блять", "блядь", "сука", "суки", "сукин",
-    "мудак", "мудила", "пидор", "гандон", "залупа", "шлюха", "fuck", "blyat", "pizdec",
+    "хуй",
+    "нахуй",
+    "похуй",
+    "хуёво",
+    "хуя",
+    "охуеть",
+    "пизда",
+    "спиздил",
+    "пиздец",
+    "ебать",
+    "заебал",
+    "наебал",
+    "выебываться",
+    "отъебись",
+    "уебок",
+    "ебёт",
+    "долбоёб",
+    "бля",
+    "блять",
+    "блядь",
+    "сука",
+    "суки",
+    "сукин",
+    "мудак",
+    "мудила",
+    "пидор",
+    "гандон",
+    "залупа",
+    "шлюха",
+    "fuck",
+    "blyat",
+    "pizdec",
 ]
 for word in swears:
     assert bot.count_swears(word) == 1, word
 innocent = [
-    "употреблять", "оскорблять", "страхуй", "себе", "небо", "хлеб", "учеба", "сукно", "мудрый", "пиджак", "худой",
-    "хулиган", "хуже", "гребень", "колебаться", "ребенок", "оскорбление", "истребитель", "Себастьян", "потребовать",
-    "застрахуй", "психует", "скребет", "погребать", "ребята", "дебаты", "амеба", "лебедь", "щебень", "бляшка",
+    "употреблять",
+    "оскорблять",
+    "страхуй",
+    "себе",
+    "небо",
+    "хлеб",
+    "учеба",
+    "сукно",
+    "мудрый",
+    "пиджак",
+    "худой",
+    "хулиган",
+    "хуже",
+    "гребень",
+    "колебаться",
+    "ребенок",
+    "оскорбление",
+    "истребитель",
+    "Себастьян",
+    "потребовать",
+    "застрахуй",
+    "психует",
+    "скребет",
+    "погребать",
+    "ребята",
+    "дебаты",
+    "амеба",
+    "лебедь",
+    "щебень",
+    "бляшка",
 ]
 for word in innocent:
     assert bot.count_swears(word) == 0, word
@@ -75,15 +131,28 @@ assert bot.title_of(conn, CHAT, 1, 100) == ("🥷", "Генин")
 
 # --- texts
 stats = bot.stats_text(conn, CHAT, 1, now.date())
-assert "Олег — Генин" in stats and "Сообщений: 100\nсегодня 100 · за неделю 100" in stats and "До ранга ⚔️ Чунин: ещё 200" in stats
-assert "Место по сообщениям: 2 из 2" in stats and "Матов: 0" in stats and "святой" in stats and "Место по матам" not in stats
+assert (
+    "Олег — Генин" in stats
+    and "Сообщений: 100\nсегодня 100 · за неделю 100" in stats
+    and "До ранга ⚔️ Чунин: ещё 200" in stats
+)
+assert (
+    "Место по сообщениям: 2 из 2" in stats
+    and "Матов: 0" in stats
+    and "святой" in stats
+    and "Место по матам" not in stats
+)
 stats = bot.stats_text(conn, CHAT, 2, now.date())
 assert "👒 Дима — Хокаге" in stats and "Место по сообщениям: 1 из 2" in stats
 assert "Матов: 21\nсегодня 12 · за неделю 21" in stats and "Место по матам: 1 из 2" in stats
 assert "Мат примерно в каждом 5-м сообщении" in stats, stats
 assert "Пока ни одного" in bot.stats_text(conn, CHAT, 999, now.date())
 top = bot.top_text(conn, CHAT)
-assert top.index("Дима") < top.index("Олег") and "1. 👒 Дима — 💬 101 · 🤬 21" in top and "2. 🥷 Олег — 💬 100 · 🤬 0" in top
+assert (
+    top.index("Дима") < top.index("Олег")
+    and "1. 👒 Дима — 💬 101 · 🤬 21" in top
+    and "2. 🥷 Олег — 💬 100 · 🤬 0" in top
+)
 mat = bot.mat_text(conn, CHAT, now.date())
 week_part, total_part = mat.split("За всё время")
 assert "1. Дима — 21" in week_part and "1. Дима — 21" in total_part
@@ -163,7 +232,13 @@ def stats_for(args=(), reply_to=None, entities=()):
     async def reply_text(text, **kw):
         out.append(text)
 
-    message = NS(sender_chat=None, from_user=NS(id=2, full_name="Диана", is_bot=False), reply_to_message=reply_to, entities=list(entities), reply_text=reply_text)
+    message = NS(
+        sender_chat=None,
+        from_user=NS(id=2, full_name="Диана", is_bot=False),
+        reply_to_message=reply_to,
+        entities=list(entities),
+        reply_text=reply_text,
+    )
     update = NS(effective_message=message, effective_chat=NS(id=G3, type="supergroup"))
     asyncio.run(bot.stats_cmd(update, NS(args=list(args))))
     return out[0]
@@ -178,9 +253,13 @@ assert stats_for(entities=[NS(type="text_mention", user=NS(id=1))]).startswith("
 
 # the old chats table gains the new columns
 old = bot.sqlite3.connect(os.path.join(tempfile.mkdtemp(), "old.db"))
-old.execute("CREATE TABLE members (chat_id INTEGER NOT NULL, user_id INTEGER NOT NULL, name TEXT, messages INTEGER NOT NULL DEFAULT 0, swears INTEGER NOT NULL DEFAULT 0, PRIMARY KEY (chat_id, user_id))")
+old.execute(
+    "CREATE TABLE members (chat_id INTEGER NOT NULL, user_id INTEGER NOT NULL, name TEXT, messages INTEGER NOT NULL DEFAULT 0, swears INTEGER NOT NULL DEFAULT 0, PRIMARY KEY (chat_id, user_id))"
+)
 old.execute("CREATE TABLE chats (chat_id INTEGER PRIMARY KEY, title TEXT, hokage_id INTEGER, report_week TEXT)")
-old.execute("CREATE TABLE daily (chat_id INTEGER NOT NULL, user_id INTEGER NOT NULL, day TEXT NOT NULL, swears INTEGER NOT NULL DEFAULT 0, PRIMARY KEY (chat_id, user_id, day))")
+old.execute(
+    "CREATE TABLE daily (chat_id INTEGER NOT NULL, user_id INTEGER NOT NULL, day TEXT NOT NULL, swears INTEGER NOT NULL DEFAULT 0, PRIMARY KEY (chat_id, user_id, day))"
+)
 old.commit()
 bot.DB_PATH, saved = old.execute("PRAGMA database_list").fetchone()[2], bot.DB_PATH
 bot.connect().close()
@@ -189,4 +268,193 @@ assert "messages" in {r[1] for r in old.execute("PRAGMA table_info(daily)")}
 assert "username" in {r[1] for r in old.execute("PRAGMA table_info(members)")}
 bot.DB_PATH = saved
 
+# --- handlers: every registered handler runs end to end on fakes ---------------
+from telegram.constants import ChatMemberStatus  # noqa: E402
+
+HG = -100999  # a fresh group for handler checks
+sent = []
+answers = []
+edits = []
+
+
+class FakeBot:
+    username = "shinobi_test_bot"
+    can_read_all_group_messages = False
+
+    async def get_me(self):
+        return self
+
+    async def send_message(self, chat_id, text, **kw):
+        sent.append((chat_id, text))
+
+    async def get_chat_member(self, chat_id, user_id):
+        return NS(status=ChatMemberStatus.ADMINISTRATOR if user_id == 1 else ChatMemberStatus.MEMBER)
+
+
+def ctx(args=()):
+    return NS(args=list(args), bot=FakeBot())
+
+
+def msg(chat_type="supergroup", text="привет", user_id=1, name="Админ", **extra):
+    replies = []
+
+    async def reply_text(text, **kw):
+        replies.append(text)
+
+    message = NS(
+        text=text,
+        caption=None,
+        sender_chat=None,
+        from_user=NS(id=user_id, full_name=name, is_bot=False, username=None),
+        reply_to_message=None,
+        entities=[],
+        reply_text=reply_text,
+        **extra,
+    )
+    return NS(effective_message=message, effective_chat=NS(id=HG, type=chat_type, title="Тест")), replies
+
+
+# private chat: every command answers with the help, nothing is counted
+for cmd in (bot.help_cmd, bot.stats_cmd, bot.top_cmd, bot.mat_cmd, bot.chat_cmd, bot.settings_cmd):
+    update, replies = msg("private")
+    asyncio.run(cmd(update, ctx()))
+    assert len(replies) == 1 and "группу" in replies[0].lower(), (cmd.__name__, replies)
+
+# group: /start welcomes, "/start add" stays silent
+update, replies = msg()
+asyncio.run(bot.help_cmd(update, ctx()))
+assert replies == [bot.WELCOME]
+update, replies = msg()
+asyncio.run(bot.help_cmd(update, ctx(["add"])))
+assert replies == []
+
+# messages are counted (also swears and anonymous admins), bots and anonymous senders are skipped
+for _ in range(3):
+    update, _r = msg(text="просто текст")
+    asyncio.run(bot.on_message(update, ctx()))
+update, _r = msg(text="блядь", user_id=2, name="Диана")
+asyncio.run(bot.on_message(update, ctx()))
+update, _r = msg(text="от бота", user_id=5, name="Бот")
+update.effective_message.from_user.is_bot = True
+asyncio.run(bot.on_message(update, ctx()))
+with bot.db() as c2:
+    rows = dict(c2.execute("SELECT user_id, messages FROM members WHERE chat_id = ?", (HG,)).fetchall())
+assert rows == {1: 3, 2: 1}, rows
+
+for cmd in (bot.stats_cmd, bot.top_cmd, bot.mat_cmd, bot.chat_cmd):
+    update, replies = msg()
+    asyncio.run(cmd(update, ctx()))
+    assert len(replies) == 1 and replies[0], cmd.__name__
+update, replies = msg()
+asyncio.run(bot.mat_cmd(update, ctx()))
+assert "Диана" in replies[0]
+
+# settings: shown to everyone, changed only by admins
+update, replies = msg()
+asyncio.run(bot.settings_cmd(update, ctx()))
+assert "Настройки" in replies[0]
+
+
+def tap_setting(user_id, data):
+    answers.clear()
+    edits.clear()
+
+    async def answer(text=None, show_alert=False):
+        answers.append(text)
+
+    async def edit_message_text(text, **kw):
+        edits.append(text)
+
+    query = NS(
+        data=data,
+        from_user=NS(id=user_id),
+        message=NS(chat=NS(id=HG)),
+        answer=answer,
+        edit_message_text=edit_message_text,
+    )
+    asyncio.run(bot.settings_button(NS(callback_query=query), ctx()))
+
+
+tap_setting(2, "s:pace:fast")  # not an admin
+assert answers == [bot.NOT_ADMIN] and not edits
+with bot.db() as c2:
+    before = bot.chat_settings(c2, HG)
+tap_setting(1, "s:pace:fast")
+assert answers == ["Сохранил ✅"] and len(edits) == 1
+with bot.db() as c2:
+    assert bot.chat_settings(c2, HG)[0] == "fast" != before[0]
+tap_setting(1, "s:pace:nonsense")  # unknown value changes nothing
+assert answers == [None] and not edits
+tap_setting(1, "garbage")
+assert answers == [None]
+
+
+# the bot joins, gets promoted, leaves
+def member_update(old, new, chat_type="supergroup"):
+    return NS(
+        my_chat_member=NS(
+            chat=NS(id=HG, type=chat_type, title="Тест"),
+            old_chat_member=NS(status=old),
+            new_chat_member=NS(status=new),
+        )
+    )
+
+
+sent.clear()
+asyncio.run(bot.membership(member_update(ChatMemberStatus.LEFT, ChatMemberStatus.MEMBER), ctx()))
+assert len(sent) == 1 and sent[0][1].startswith(bot.WELCOME) and bot.CANT_READ in sent[0][1]
+sent.clear()
+asyncio.run(bot.membership(member_update(ChatMemberStatus.MEMBER, ChatMemberStatus.ADMINISTRATOR), ctx()))
+assert len(sent) == 1 and "начинаю считать" in sent[0][1]
+sent.clear()
+asyncio.run(bot.membership(member_update(ChatMemberStatus.MEMBER, ChatMemberStatus.LEFT), ctx()))
+asyncio.run(bot.membership(member_update(ChatMemberStatus.LEFT, ChatMemberStatus.MEMBER, "private"), ctx()))
+assert sent == []
+
+# group is upgraded to a supergroup: stats move to the new id
+NEW_HG = -1001000000999
+update = NS(effective_message=NS(migrate_to_chat_id=NEW_HG, migrate_from_chat_id=None, chat_id=HG))
+asyncio.run(bot.migrate_chat(update, ctx()))
+with bot.db() as c2:
+    assert c2.execute("SELECT COUNT(*) FROM members WHERE chat_id = ?", (HG,)).fetchone() == (0,)
+    assert c2.execute("SELECT COUNT(*) FROM members WHERE chat_id = ?", (NEW_HG,)).fetchone() == (2,)
+
+# the Sunday tick posts the weekly report once
+sent.clear()
+sunday = dt.datetime.now(TZ)
+sunday += dt.timedelta(days=(bot.REPORT_WEEKDAY - sunday.weekday()) % 7)
+sunday = sunday.replace(hour=21, minute=0)
+with bot.db() as c2:
+    c2.execute("DELETE FROM weekly")
+    bot.record_message(c2, HG, 1, "Админ", 0, sunday, [], None)
+real_now = bot.dt.datetime
+
+
+class FrozenNow(real_now):
+    @classmethod
+    def now(cls, tz=None):
+        return sunday
+
+
+bot.dt = NS(**{k: getattr(dt, k) for k in dir(dt) if not k.startswith("__")})
+bot.dt.datetime = FrozenNow
+try:
+    asyncio.run(bot.tick(ctx()))
+    asyncio.run(bot.tick(ctx()))
+finally:
+    bot.dt = dt
+assert len(sent) == 1 and "Итоги недели" in sent[0][1], sent
+
+# --- sentry is off unless SENTRY_DSN is set -----------------------------------
+os.environ.pop("SENTRY_DSN", None)
+assert bot.init_sentry() is False
+os.environ["SENTRY_DSN"] = "https://key@o0.ingest.sentry.io/1"
+assert bot.init_sentry() is True
+os.environ.pop("SENTRY_DSN")
+
 print("ok")
+
+
+def test_all_checks_ran():
+    # The checks above run at import time (a failed assert is a collection error); pytest needs one test to report.
+    assert True

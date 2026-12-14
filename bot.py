@@ -13,6 +13,7 @@ import re
 import sqlite3
 from zoneinfo import ZoneInfo
 
+import sentry_sdk
 from telegram import (
     BotCommand,
     BotCommandScopeAllGroupChats,
@@ -75,7 +76,20 @@ SWEAR_LEVELS = {  # daily swear counts the bot comments on
 DEFAULT_PACE, DEFAULT_SWEARS = "normal", "normal"
 
 
-MONTHS = ["января", "февраля", "марта", "апреля", "мая", "июня", "июля", "августа", "сентября", "октября", "ноября", "декабря"]
+MONTHS = [
+    "января",
+    "февраля",
+    "марта",
+    "апреля",
+    "мая",
+    "июня",
+    "июля",
+    "августа",
+    "сентября",
+    "октября",
+    "ноября",
+    "декабря",
+]
 
 WELCOME = (
     "🥷 Всем привет, шиноби! Теперь я веду статистику чата:\n\n"
@@ -348,7 +362,9 @@ def record_message(
 
     if rank_for(after, scale) != rank_for(before, scale):
         emoji, title = rank_for(after, scale)
-        out.append(f"🎉 {esc(name)} теперь {emoji} {title}! ({after} {plural(after, 'сообщение', 'сообщения', 'сообщений')})")
+        out.append(
+            f"🎉 {esc(name)} теперь {emoji} {title}! ({after} {plural(after, 'сообщение', 'сообщения', 'сообщений')})"
+        )
 
     today_before = conn.execute(
         "SELECT swears FROM daily WHERE chat_id = ? AND user_id = ? AND day = ?", (chat_id, user_id, day)
@@ -391,19 +407,31 @@ def title_of(conn: sqlite3.Connection, chat_id: int, user_id: int, messages: int
 
 
 def stats_text(conn: sqlite3.Connection, chat_id: int, user_id: int, today: dt.date) -> str:
-    row = conn.execute("SELECT name, messages, swears FROM members WHERE chat_id = ? AND user_id = ?", (chat_id, user_id)).fetchone()
+    row = conn.execute(
+        "SELECT name, messages, swears FROM members WHERE chat_id = ? AND user_id = ?", (chat_id, user_id)
+    ).fetchone()
     if not row:
         return "Пока ни одного сообщения не насчитал. Пишите в чат, и ранг пойдёт вверх 🥷"
     name, messages, swears = row
     emoji, title = title_of(conn, chat_id, user_id, messages)
     total = conn.execute("SELECT COUNT(*) FROM members WHERE chat_id = ?", (chat_id,)).fetchone()[0]
-    place = conn.execute("SELECT COUNT(*) FROM members WHERE chat_id = ? AND messages > ?", (chat_id, messages)).fetchone()[0] + 1
-    swear_place = conn.execute("SELECT COUNT(*) FROM members WHERE chat_id = ? AND swears > ?", (chat_id, swears)).fetchone()[0] + 1
+    place = (
+        conn.execute("SELECT COUNT(*) FROM members WHERE chat_id = ? AND messages > ?", (chat_id, messages)).fetchone()[
+            0
+        ]
+        + 1
+    )
+    swear_place = (
+        conn.execute("SELECT COUNT(*) FROM members WHERE chat_id = ? AND swears > ?", (chat_id, swears)).fetchone()[0]
+        + 1
+    )
     week = conn.execute(
-        "SELECT messages, swears FROM weekly WHERE chat_id = ? AND user_id = ? AND week = ?", (chat_id, user_id, week_key(today))
+        "SELECT messages, swears FROM weekly WHERE chat_id = ? AND user_id = ? AND week = ?",
+        (chat_id, user_id, week_key(today)),
     ).fetchone() or (0, 0)
     day = conn.execute(
-        "SELECT messages, swears FROM daily WHERE chat_id = ? AND user_id = ? AND day = ?", (chat_id, user_id, today.isoformat())
+        "SELECT messages, swears FROM daily WHERE chat_id = ? AND user_id = ? AND day = ?",
+        (chat_id, user_id, today.isoformat()),
     ).fetchone() or (0, 0)
 
     lines = [f"{emoji} {esc(name)} — {title}"]
@@ -425,7 +453,9 @@ def stats_text(conn: sqlite3.Connection, chat_id: int, user_id: int, today: dt.d
         if favourite:
             lines.append(f"❤️ Любимый: «{esc(favourite[0][0])}» ({favourite[0][1]})")
         every = max(1, round(messages / swears))
-        lines.append("📈 Мат почти в каждом сообщении" if every == 1 else f"📈 Мат примерно в каждом {every}-м сообщении")
+        lines.append(
+            "📈 Мат почти в каждом сообщении" if every == 1 else f"📈 Мат примерно в каждом {every}-м сообщении"
+        )
     else:
         lines.append("😇 Ни одного мата — святой шиноби")
     return "\n".join(lines)
@@ -433,7 +463,8 @@ def stats_text(conn: sqlite3.Connection, chat_id: int, user_id: int, today: dt.d
 
 def top_text(conn: sqlite3.Connection, chat_id: int) -> str:
     rows = conn.execute(
-        "SELECT user_id, name, messages, swears FROM members WHERE chat_id = ? ORDER BY messages DESC, name LIMIT 15", (chat_id,)
+        "SELECT user_id, name, messages, swears FROM members WHERE chat_id = ? ORDER BY messages DESC, name LIMIT 15",
+        (chat_id,),
     ).fetchall()
     if not rows:
         return "Пока пусто: я считаю сообщения с момента, как меня добавили."
@@ -445,7 +476,9 @@ def top_text(conn: sqlite3.Connection, chat_id: int) -> str:
     return "\n".join(lines)
 
 
-def top_swears(conn: sqlite3.Connection, chat_id: int, user_id: int | None = None, limit: int = 10) -> list[tuple[str, int]]:
+def top_swears(
+    conn: sqlite3.Connection, chat_id: int, user_id: int | None = None, limit: int = 10
+) -> list[tuple[str, int]]:
     """The most frequent swear words in a chat, or of one member."""
     if user_id is None:
         query, params = "SELECT word, SUM(count) c FROM swear_words WHERE chat_id = ? GROUP BY word", (chat_id,)
@@ -464,15 +497,18 @@ def most_frequent_text(conn: sqlite3.Connection, chat_id: int, limit: int = 10) 
 def chat_text(conn: sqlite3.Connection, chat_id: int, today: dt.date) -> str:
     """The whole group at a glance."""
     members, messages, swears = conn.execute(
-        "SELECT COUNT(*), COALESCE(SUM(messages), 0), COALESCE(SUM(swears), 0) FROM members WHERE chat_id = ?", (chat_id,)
+        "SELECT COUNT(*), COALESCE(SUM(messages), 0), COALESCE(SUM(swears), 0) FROM members WHERE chat_id = ?",
+        (chat_id,),
     ).fetchone()
     if not members:
         return "Пока пусто: я считаю сообщения с момента, как меня добавили."
     day_msgs, day_swears = conn.execute(
-        "SELECT COALESCE(SUM(messages), 0), COALESCE(SUM(swears), 0) FROM daily WHERE chat_id = ? AND day = ?", (chat_id, today.isoformat())
+        "SELECT COALESCE(SUM(messages), 0), COALESCE(SUM(swears), 0) FROM daily WHERE chat_id = ? AND day = ?",
+        (chat_id, today.isoformat()),
     ).fetchone()
     week_msgs, week_swears = conn.execute(
-        "SELECT COALESCE(SUM(messages), 0), COALESCE(SUM(swears), 0) FROM weekly WHERE chat_id = ? AND week = ?", (chat_id, week_key(today))
+        "SELECT COALESCE(SUM(messages), 0), COALESCE(SUM(swears), 0) FROM weekly WHERE chat_id = ? AND week = ?",
+        (chat_id, week_key(today)),
     ).fetchone()
     since = conn.execute("SELECT MIN(day) FROM daily WHERE chat_id = ?", (chat_id,)).fetchone()[0]
 
@@ -493,11 +529,31 @@ def chat_text(conn: sqlite3.Connection, chat_id: int, today: dt.date) -> str:
         lines.append(f"📈 Мат примерно в каждом {max(1, round(messages / swears))}-м сообщении")
     lines.append("")
     for label, query, params in [
-        ("🗣 Болтун дня", f"SELECT m.name, x.messages FROM daily x {join} WHERE x.chat_id = ? AND x.day = ? ORDER BY x.messages DESC", (chat_id, today.isoformat())),
-        ("🗣 Болтун недели", f"SELECT m.name, x.messages FROM weekly x {join} WHERE x.chat_id = ? AND x.week = ? ORDER BY x.messages DESC", (chat_id, week_key(today))),
-        ("🤬 Сквернослов дня", f"SELECT m.name, x.swears FROM daily x {join} WHERE x.chat_id = ? AND x.day = ? ORDER BY x.swears DESC", (chat_id, today.isoformat())),
-        ("🤬 Сквернослов недели", f"SELECT m.name, x.swears FROM weekly x {join} WHERE x.chat_id = ? AND x.week = ? ORDER BY x.swears DESC", (chat_id, week_key(today))),
-        ("👒 Хокаге", "SELECT m.name, m.messages FROM chats c JOIN members m ON m.chat_id = c.chat_id AND m.user_id = c.hokage_id WHERE c.chat_id = ?", (chat_id,)),
+        (
+            "🗣 Болтун дня",
+            f"SELECT m.name, x.messages FROM daily x {join} WHERE x.chat_id = ? AND x.day = ? ORDER BY x.messages DESC",
+            (chat_id, today.isoformat()),
+        ),
+        (
+            "🗣 Болтун недели",
+            f"SELECT m.name, x.messages FROM weekly x {join} WHERE x.chat_id = ? AND x.week = ? ORDER BY x.messages DESC",
+            (chat_id, week_key(today)),
+        ),
+        (
+            "🤬 Сквернослов дня",
+            f"SELECT m.name, x.swears FROM daily x {join} WHERE x.chat_id = ? AND x.day = ? ORDER BY x.swears DESC",
+            (chat_id, today.isoformat()),
+        ),
+        (
+            "🤬 Сквернослов недели",
+            f"SELECT m.name, x.swears FROM weekly x {join} WHERE x.chat_id = ? AND x.week = ? ORDER BY x.swears DESC",
+            (chat_id, week_key(today)),
+        ),
+        (
+            "👒 Хокаге",
+            "SELECT m.name, m.messages FROM chats c JOIN members m ON m.chat_id = c.chat_id AND m.user_id = c.hokage_id WHERE c.chat_id = ?",
+            (chat_id,),
+        ),
     ]:
         who = leader(query, params)
         if who:
@@ -514,7 +570,8 @@ def mat_text(conn: sqlite3.Connection, chat_id: int, today: dt.date) -> str:
         (chat_id, week_key(today)),
     ).fetchall()
     total = conn.execute(
-        "SELECT name, swears FROM members WHERE chat_id = ? AND swears > 0 ORDER BY swears DESC, name LIMIT 10", (chat_id,)
+        "SELECT name, swears FROM members WHERE chat_id = ? AND swears > 0 ORDER BY swears DESC, name LIMIT 10",
+        (chat_id,),
     ).fetchall()
     if not total:
         return "🤬 Матометр: пока ни одного мата. Подозрительно культурный чат 😇"
@@ -539,7 +596,10 @@ def weekly_report(conn: sqlite3.Connection, chat_id: int, week: str) -> str | No
     lines += [f"{medals[i]} {esc(n)} — {m}" for i, (n, m, _) in enumerate(rows[:3])]
     swearer = max(rows, key=lambda r: r[2])
     if swearer[2]:
-        lines += ["", f"🤬 Сквернослов недели: {esc(swearer[0])} — {swearer[2]} {plural(swearer[2], 'мат', 'мата', 'матов')}"]
+        lines += [
+            "",
+            f"🤬 Сквернослов недели: {esc(swearer[0])} — {swearer[2]} {plural(swearer[2], 'мат', 'мата', 'матов')}",
+        ]
     saints = [esc(n) for n, _, s in rows if s == 0]
     if saints:
         lines.append(f"😇 Ни одного мата: {', '.join(saints)}")
@@ -548,7 +608,10 @@ def weekly_report(conn: sqlite3.Connection, chat_id: int, week: str) -> str | No
         (chat_id,),
     ).fetchone()
     if chat:
-        lines += ["", f"👒 Хокаге чата: {esc(chat[0])} ({chat[1]} {plural(chat[1], 'сообщение', 'сообщения', 'сообщений')})"]
+        lines += [
+            "",
+            f"👒 Хокаге чата: {esc(chat[0])} ({chat[1]} {plural(chat[1], 'сообщение', 'сообщения', 'сообщений')})",
+        ]
     return "\n".join(lines)
 
 
@@ -610,7 +673,9 @@ async def on_message(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None
 def find_members(conn: sqlite3.Connection, chat_id: int, query: str) -> list[tuple[int, str]]:
     """Members by @username (exact) or by a part of their name."""
     query = query.strip()
-    rows = conn.execute("SELECT user_id, name, username FROM members WHERE chat_id = ? ORDER BY messages DESC", (chat_id,)).fetchall()
+    rows = conn.execute(
+        "SELECT user_id, name, username FROM members WHERE chat_id = ? ORDER BY messages DESC", (chat_id,)
+    ).fetchall()
     if query.startswith("@"):
         handle = query[1:].lower()
         return [(u, n) for u, n, username in rows if username and username.lower() == handle]
@@ -788,7 +853,17 @@ async def post_init(app: Application) -> None:
     await app.bot.set_my_commands([BotCommand("start", "Что я умею")], scope=BotCommandScopeAllPrivateChats())
 
 
+def init_sentry() -> bool:
+    """Error reporting is on only when SENTRY_DSN is set; log errors reach Sentry through its logging integration."""
+    dsn = os.environ.get("SENTRY_DSN", "").strip()
+    if not dsn:
+        return False
+    sentry_sdk.init(dsn=dsn)
+    return True
+
+
 def main() -> None:
+    init_sentry()
     connect().close()
     app = Application.builder().token(os.environ["TELEGRAM_BOT_TOKEN"]).post_init(post_init).build()
     app.add_handler(CommandHandler(["start", "help"], help_cmd))
