@@ -4,6 +4,8 @@ Telegram-бот-«ниндзя»: считает сообщения и маты 
 
 ## Стек
 Python 3.13, python-telegram-bot[job-queue] 22.x (polling), SQLite (`DB_PATH`, в Docker `/data/shinobi.db`), sentry-sdk (`SENTRY_DSN`, пусто — выключен). Один файл `bot.py`.
+Прямые зависимости — `requirements.in`, все версии закреплены в `requirements.txt` (`pip-compile --no-strip-extras --output-file=requirements.txt requirements.in`). CI проверяет их `pip-audit`.
+`ALLOWED_CHAT_IDS` (необязательно): id групп через запятую; если задан, бот выходит из остальных групп. При переходе группы в супергруппу id меняется — впишите новый.
 
 ## Запуск
 ```sh
@@ -26,3 +28,7 @@ ruff check . && ruff format --check . && pytest
 
 ## Ресурсы
 Лимит памяти `mem_limit: 128m` в `docker-compose.yaml`. Volume подключён как external с прежним именем, переименовывать его нельзя.
+Бот в контейнере работает от uid 10001: `entrypoint.sh` стартует от root только чтобы отдать `/data` этому uid (volume создан, когда бот работал от root).
+
+## Sentry и приватность
+Токен бота стоит в каждом URL Bot API, а в событиях лежат тексты сообщений. Поэтому в `init_sentry` выключен HttpxIntegration, не собираются переменные стека и user info, а `scrub_event` вырезает токен из событий и breadcrumbs. Не ослаблять без причины: тест в `tests/test_bot.py` ловит утечку.

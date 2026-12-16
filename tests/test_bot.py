@@ -445,12 +445,211 @@ finally:
     bot.dt = dt
 assert len(sent) == 1 and "Итоги недели" in sent[0][1], sent
 
-# --- sentry is off unless SENTRY_DSN is set -----------------------------------
+# --- limits: made-up swear words don't grow the database forever ---------------
+G4 = -100444
+with bot.db() as c2:
+    long_word = "пизд" + "а" * 40
+    bot.record_message(c2, G4, 1, "Олег", 2, now, ["бля", long_word])
+    assert c2.execute("SELECT word FROM swear_words WHERE chat_id = ?", (G4,)).fetchall() == [("бля",)]
+    assert c2.execute("SELECT swears FROM members WHERE chat_id = ?", (G4,)).fetchone() == (2,)  # still counted
+    many = [f"пизд{'а' * i}" for i in range(1, 16)]
+    bot.record_message(c2, G4, 2, "Дима", len(many), now, many + many[:3])
+    rows = dict(c2.execute("SELECT word, count FROM swear_words WHERE chat_id = ? AND user_id = 2", (G4,)).fetchall())
+    assert len(rows) == bot.MAX_WORDS_PER_MESSAGE and rows[many[0]] == 2, rows
+    saved_cap, bot.MAX_WORDS_PER_MEMBER = bot.MAX_WORDS_PER_MEMBER, 11
+    bot.record_message(c2, G4, 2, "Дима", 3, now, ["бля", "сука", many[0]])  # one new word fits, known ones count
+    bot.MAX_WORDS_PER_MEMBER = saved_cap
+    rows = dict(c2.execute("SELECT word, count FROM swear_words WHERE chat_id = ? AND user_id = 2", (G4,)).fetchall())
+    assert len(rows) == 11 and rows["бля"] == 1 and "сука" not in rows and rows[many[0]] == 3, rows
+
+# /stats with a huge name is cut, so the "not found" reply stays short
+assert len(stats_for(["я" * 5000])) < 200
+
+# --- commands per member are rate limited ---------------------------------------
+assert all(bot.command_allowed(1, 7, now=100.0 + i) for i in range(bot.COMMAND_LIMIT))
+assert not bot.command_allowed(1, 7, now=105.0)
+assert bot.command_allowed(1, 8, now=105.0) and bot.command_allowed(2, 7, now=105.0)  # others, other chats
+assert bot.command_allowed(1, 7, now=100.0 + bot.COMMAND_WINDOW + 1)  # the window moved on
+calls = []
+
+
+async def counted(update, context):
+    calls.append(1)
+
+
+limited = bot.throttled(counted)
+for _ in range(bot.COMMAND_LIMIT + 3):
+    update, _r = msg(user_id=42)
+    asyncio.run(limited(update, ctx()))
+assert len(calls) == bot.COMMAND_LIMIT
+
+# --- /forget deletes one member's stats in one chat, only after their own tap -------
+G5 = -100555
+with bot.db() as c2:
+    for _ in range(3):
+        bot.record_message(c2, G5, 1, "Олег", 1, now, ["бля"])
+        bot.record_message(c2, G5, 2, "Дима", 1, now, ["сука"])
+        bot.record_message(c2, G3, 1, "Олег Ли", 0, now)
+    bot.remember_chat(c2, G5, "G5")
+    c2.execute("UPDATE chats SET hokage_id = 1 WHERE chat_id = ?", (G5,))
+update, replies = msg()
+update.effective_chat.id = G5
+asyncio.run(bot.forget_cmd(update, ctx()))
+assert replies == [bot.FORGET_ASK]
+update, replies = msg()
+update.effective_message.sender_chat = NS(id=G5)
+asyncio.run(bot.forget_cmd(update, ctx()))
+assert replies == [bot.FORGET_ANONYMOUS]
+
+
+def tap_forget(user_id, data):
+    answers.clear()
+    edits.clear()
+
+    async def answer(text=None, show_alert=False):
+        answers.append(text)
+
+    async def edit_message_text(text, **kw):
+        edits.append(text)
+
+    query = NS(
+        data=data,
+        from_user=NS(id=user_id),
+        message=NS(chat=NS(id=G5)),
+        answer=answer,
+        edit_message_text=edit_message_text,
+    )
+    asyncio.run(bot.forget_button(NS(callback_query=query), ctx()))
+
+
+def stats_rows(chat_id, user_id):
+    with bot.db() as c2:
+        return sum(
+            c2.execute(f"SELECT COUNT(*) FROM {t} WHERE chat_id = ? AND user_id = ?", (chat_id, user_id)).fetchone()[0]
+            for t in bot.STATS_TABLES
+        )
+
+
+tap_forget(2, "f:1")  # someone else's button
+assert answers == [bot.FORGET_NOT_YOURS] and stats_rows(G5, 1) > 0
+tap_forget(1, "f:1")
+assert answers == ["Удалил ✅"] and edits == [bot.FORGET_DONE]
+assert stats_rows(G5, 1) == 0 and stats_rows(G5, 2) > 0 and stats_rows(G3, 1) > 0  # others and other chats stay
+with bot.db() as c2:
+    assert c2.execute("SELECT hokage_id FROM chats WHERE chat_id = ?", (G5,)).fetchone() == (None,)
+
+# --- a group the bot left is deleted after RETENTION_DAYS, unless the bot is back ----
+with bot.db() as c2:
+    bot.remember_chat(c2, HG, "Тест")
+asyncio.run(bot.membership(member_update(ChatMemberStatus.MEMBER, ChatMemberStatus.LEFT), ctx()))
+with bot.db() as c2:
+    left_at = c2.execute("SELECT left_at FROM chats WHERE chat_id = ?", (HG,)).fetchone()[0]
+    assert left_at == dt.datetime.now(TZ).date().isoformat(), left_at
+    bot.mark_left(c2, G5, now.date())
+    assert bot.purge_left_chats(c2, now.date() + dt.timedelta(days=bot.RETENTION_DAYS)) == []
+    bot.remember_chat(c2, G5, "back")  # added back: nothing is deleted
+    assert G5 not in bot.purge_left_chats(c2, now.date() + dt.timedelta(days=99))
+    bot.mark_left(c2, G5, now.date())
+    assert bot.purge_left_chats(c2, now.date() + dt.timedelta(days=bot.RETENTION_DAYS + 1)) == [G5]
+    assert c2.execute("SELECT COUNT(*) FROM chats WHERE chat_id = ?", (G5,)).fetchone() == (0,)
+assert stats_rows(G5, 2) == 0 and stats_rows(G3, 1) > 0
+
+# --- group -> supergroup adds up rows that already exist under the new id, swear words too ----
+OLD, NEW = -400, -1000000000400
+with bot.db() as c2:
+    bot.record_message(c2, OLD, 1, "Олег", 2, now, ["бля", "бля"])
+    bot.set_setting(c2, OLD, "pace", "slow")
+    bot.record_message(c2, NEW, 1, "Олег", 1, now, ["бля"])  # the supergroup already saw a message
+update = NS(effective_message=NS(migrate_to_chat_id=None, migrate_from_chat_id=OLD, chat_id=NEW))
+asyncio.run(bot.migrate_chat(update, ctx()))
+with bot.db() as c2:
+    for t in (*bot.STATS_TABLES, "chats"):
+        assert c2.execute(f"SELECT COUNT(*) FROM {t} WHERE chat_id = ?", (OLD,)).fetchone() == (0,), t
+    assert c2.execute("SELECT messages, swears FROM members WHERE chat_id = ?", (NEW,)).fetchone() == (2, 3)
+    assert c2.execute("SELECT messages, swears FROM daily WHERE chat_id = ?", (NEW,)).fetchone() == (2, 3)
+    assert bot.top_swears(c2, NEW) == [("бля", 3)]
+    assert bot.chat_settings(c2, NEW)[0] == "slow"
+
+# --- the optional allowlist: the bot leaves other groups and counts nothing there -------
+left = []
+
+
+class LeavingBot(FakeBot):
+    async def leave_chat(self, chat_id):
+        left.append(chat_id)
+
+
+bot.ALLOWED_CHATS = frozenset({G3})
+try:
+    update, _r = msg(text="блядь")
+    asyncio.run(bot.on_message(update, NS(args=[], bot=LeavingBot())))
+    asyncio.run(bot.membership(member_update(ChatMemberStatus.LEFT, ChatMemberStatus.MEMBER), NS(bot=LeavingBot())))
+finally:
+    bot.ALLOWED_CHATS = frozenset()
+assert left == [HG, HG]
+with bot.db() as c2:
+    assert c2.execute("SELECT COUNT(*) FROM members WHERE chat_id = ?", (HG,)).fetchone() == (0,)
+
+# --- errors are logged by ids, without the update's text ------------------------------
+import logging  # noqa: E402
+
+records = []
+handler = logging.Handler()
+handler.emit = records.append
+bot.log.addHandler(handler)
+update, _r = msg(text="секретный текст")
+update.update_id = 77
+asyncio.run(bot.on_error(update, NS(error=ValueError("boom"))))
+bot.log.removeHandler(handler)
+assert len(records) == 1 and records[0].getMessage() == f"Error handling update 77 in chat {HG}"
+assert records[0].exc_info[1].args == ("boom",)
+
+# --- sentry is off unless SENTRY_DSN is set; the bot token and message texts never reach it -----
+import httpx  # noqa: E402
+import sentry_sdk  # noqa: E402
+from sentry_sdk.transport import Transport  # noqa: E402
+
 os.environ.pop("SENTRY_DSN", None)
 assert bot.init_sentry() is False
+
+TOKEN = "123456789:AAFake-Token_value"
+os.environ["TELEGRAM_BOT_TOKEN"] = TOKEN
+envelopes = []
+
+
+class Capture(Transport):
+    def capture_envelope(self, envelope):
+        envelopes.append(envelope.serialize().decode())
+
+
 os.environ["SENTRY_DSN"] = "https://key@o0.ingest.sentry.io/1"
-assert bot.init_sentry() is True
+assert bot.init_sentry(transport=Capture()) is True
 os.environ.pop("SENTRY_DSN")
+
+# what PTB does: Bot API calls over httpx with the token in the URL, then a handler fails with a text in a local
+with httpx.Client(transport=httpx.MockTransport(lambda request: httpx.Response(200, json={"ok": True}))) as client:
+    client.post(f"https://api.telegram.org/bot{TOKEN}/getUpdates")
+sentry_sdk.add_breadcrumb(category="custom", message=f"GET https://api.telegram.org/bot{TOKEN}/getMe")
+sentry_sdk.add_breadcrumb(category="custom", message="GET https://api.telegram.org/bot987654:Other-Token/getMe")
+
+
+def failing_handler():
+    text = "-".join(["secret", "message", "text"])  # noqa: F841 (a local variable Sentry must not send)
+    raise RuntimeError(f"failed at https://api.telegram.org/bot{TOKEN}/sendMessage")
+
+
+try:
+    failing_handler()
+except RuntimeError as exc:
+    asyncio.run(bot.on_error(NS(update_id=5, effective_chat=NS(id=HG)), NS(error=exc)))
+sentry_sdk.flush()
+sentry_sdk.get_client().close()
+sent_to_sentry = "".join(envelopes)
+assert "RuntimeError" in sent_to_sentry and "failing_handler" in sent_to_sentry  # the event did go out
+assert TOKEN not in sent_to_sentry and "AAFake" not in sent_to_sentry and "Other-Token" not in sent_to_sentry
+assert "bot[token]" in sent_to_sentry  # the custom breadcrumbs are kept, scrubbed
+assert "secret-message-text" not in sent_to_sentry and "api.telegram.org/bot123" not in sent_to_sentry
+os.environ.pop("TELEGRAM_BOT_TOKEN")
 
 print("ok")
 

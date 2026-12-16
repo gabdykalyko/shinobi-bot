@@ -6,14 +6,17 @@ Only counters are stored, never message texts.
 
 import contextlib
 import datetime as dt
+import functools
 import html
 import logging
 import os
 import re
 import sqlite3
+import time
 from zoneinfo import ZoneInfo
 
 import sentry_sdk
+from sentry_sdk.integrations.httpx import HttpxIntegration
 from telegram import (
     BotCommand,
     BotCommandScopeAllGroupChats,
@@ -39,6 +42,16 @@ DB_PATH = os.environ.get("DB_PATH", "shinobi.db")
 REPORT_WEEKDAY = 6  # Sunday
 REPORT_AT = "20:00"
 HOKAGE_MIN = 100  # messages before anyone can be Hokage
+# Optional allowlist: when set (ids separated by commas or spaces), the bot leaves every other group.
+ALLOWED_CHATS = frozenset(int(x) for x in os.environ.get("ALLOWED_CHAT_IDS", "").replace(",", " ").split())
+RETENTION_DAYS = 30  # a group's stats are deleted this long after the bot was removed from it
+
+# Limits that keep one member from filling the database or flooding the chat.
+MAX_WORD_LEN = 32  # longer swear "words" are counted but not stored
+MAX_WORDS_PER_MESSAGE = 10  # distinct swear words stored from one message
+MAX_WORDS_PER_MEMBER = 300  # distinct swear words stored per member; known ones keep counting
+MAX_QUERY_LEN = 64  # "/stats <name>"
+COMMAND_LIMIT, COMMAND_WINDOW = 5, 60.0  # commands per member per chat in that many seconds
 
 logging.basicConfig(format="%(asctime)s %(levelname)s %(message)s", level=logging.INFO)
 logging.getLogger("httpx").setLevel(logging.WARNING)
@@ -98,7 +111,7 @@ WELCOME = (
     "• Матометр: считаю маты, по воскресеньям в 20:00 подвожу итоги недели.\n\n"
     "Команды: /stats — моя статистика (/stats Олег или ответом на сообщение — чужая), /chat — весь чат, "
     "/top — рейтинг, /mat — матометр, "
-    "/settings — настройки для админов.\n\n"
+    "/settings — настройки для админов, /forget — удалить свою статистику.\n\n"
     "🔒 Тексты сообщений я не храню, только счётчики и сами матные слова. Считаю с этого момента: историю чата я не вижу."
 )
 CANT_READ = (
@@ -116,6 +129,7 @@ GROUP_COMMANDS = [
     BotCommand("top", "Рейтинг чата"),
     BotCommand("mat", "Матометр"),
     BotCommand("settings", "Настройки (для админов)"),
+    BotCommand("forget", "Удалить мою статистику"),
     BotCommand("help", "Что я умею"),
 ]
 
@@ -204,8 +218,20 @@ def esc(text: str) -> str:
 # --- storage -----------------------------------------------------------------
 
 
+_schema_ready: set[str] = set()
+
+
 def connect() -> sqlite3.Connection:
+    """A connection to DB_PATH; the schema is created and upgraded once per database, not on every message."""
     conn = sqlite3.connect(DB_PATH)
+    if DB_PATH not in _schema_ready:
+        create_schema(conn)
+        _schema_ready.add(DB_PATH)
+    return conn
+
+
+def create_schema(conn: sqlite3.Connection) -> None:
+    """Create the tables and add the columns newer versions need; existing data is never touched."""
     conn.executescript(
         """
         CREATE TABLE IF NOT EXISTS members (
@@ -228,19 +254,19 @@ def connect() -> sqlite3.Connection:
             PRIMARY KEY (chat_id, user_id, word)
         );
         CREATE TABLE IF NOT EXISTS chats (
-            chat_id INTEGER PRIMARY KEY, title TEXT, hokage_id INTEGER, report_week TEXT, pace TEXT, swear_level TEXT
+            chat_id INTEGER PRIMARY KEY, title TEXT, hokage_id INTEGER, report_week TEXT, pace TEXT, swear_level TEXT,
+            left_at TEXT
         );
         """
     )
     have = {row[1] for row in conn.execute("PRAGMA table_info(chats)")}
-    for column in ("pace", "swear_level"):
+    for column in ("pace", "swear_level", "left_at"):
         if column not in have:
             conn.execute(f"ALTER TABLE chats ADD COLUMN {column} TEXT")
     if "username" not in {row[1] for row in conn.execute("PRAGMA table_info(members)")}:
         conn.execute("ALTER TABLE members ADD COLUMN username TEXT")
     if "messages" not in {row[1] for row in conn.execute("PRAGMA table_info(daily)")}:
         conn.execute("ALTER TABLE daily ADD COLUMN messages INTEGER NOT NULL DEFAULT 0")
-    return conn
 
 
 @contextlib.contextmanager
@@ -254,10 +280,76 @@ def db():
 
 
 def remember_chat(conn: sqlite3.Connection, chat_id: int, title: str | None) -> None:
+    """The bot is in this chat: keep its title, and cancel a pending deletion if the bot was added back."""
     conn.execute(
-        "INSERT INTO chats (chat_id, title) VALUES (?, ?) ON CONFLICT (chat_id) DO UPDATE SET title = excluded.title",
+        "INSERT INTO chats (chat_id, title) VALUES (?, ?) "
+        "ON CONFLICT (chat_id) DO UPDATE SET title = excluded.title, left_at = NULL",
         (chat_id, title),
     )
+
+
+STATS_TABLES = ("members", "weekly", "daily", "swear_words")
+
+
+def mark_left(conn: sqlite3.Connection, chat_id: int, today: dt.date) -> None:
+    conn.execute("UPDATE chats SET left_at = ? WHERE chat_id = ?", (today.isoformat(), chat_id))
+
+
+def purge_left_chats(conn: sqlite3.Connection, today: dt.date) -> list[int]:
+    """Delete everything about groups the bot left more than RETENTION_DAYS ago."""
+    cutoff = (today - dt.timedelta(days=RETENTION_DAYS)).isoformat()
+    gone = [row[0] for row in conn.execute("SELECT chat_id FROM chats WHERE left_at < ?", (cutoff,))]
+    for chat_id in gone:
+        for table in (*STATS_TABLES, "chats"):
+            conn.execute(f"DELETE FROM {table} WHERE chat_id = ?", (chat_id,))
+    return gone
+
+
+def forget_member(conn: sqlite3.Connection, chat_id: int, user_id: int) -> None:
+    """Delete one member's stats in one chat (/forget)."""
+    for table in STATS_TABLES:
+        conn.execute(f"DELETE FROM {table} WHERE chat_id = ? AND user_id = ?", (chat_id, user_id))
+    conn.execute("UPDATE chats SET hokage_id = NULL WHERE chat_id = ? AND hokage_id = ?", (chat_id, user_id))
+
+
+def move_chat(conn: sqlite3.Connection, old: int, new: int) -> None:
+    """A group became a supergroup: move its stats to the new id, adding up rows the new id already has."""
+    for table, key, columns, merge in (
+        (
+            "members",
+            "user_id",
+            "name, username, messages, swears",
+            "messages = messages + excluded.messages, swears = swears + excluded.swears",
+        ),
+        (
+            "weekly",
+            "user_id, week",
+            "messages, swears",
+            "messages = messages + excluded.messages, swears = swears + excluded.swears",
+        ),
+        (
+            "daily",
+            "user_id, day",
+            "messages, swears",
+            "messages = messages + excluded.messages, swears = swears + excluded.swears",
+        ),
+        ("swear_words", "user_id, word", "count", "count = count + excluded.count"),
+        (
+            "chats",
+            "",
+            "title, hokage_id, report_week, pace, swear_level",
+            "hokage_id = COALESCE(hokage_id, excluded.hokage_id), report_week = COALESCE(report_week, excluded.report_week), "
+            "pace = COALESCE(pace, excluded.pace), swear_level = COALESCE(swear_level, excluded.swear_level)",
+        ),
+    ):
+        names = ", ".join(n for n in (key, columns) if n)
+        conflict = ", ".join(n for n in ("chat_id", key) if n)
+        conn.execute(
+            f"INSERT INTO {table} (chat_id, {names}) SELECT ?, {names} FROM {table} WHERE chat_id = ? "
+            f"ON CONFLICT ({conflict}) DO UPDATE SET {merge}",
+            (new, old),
+        )
+        conn.execute(f"DELETE FROM {table} WHERE chat_id = ?", (old,))
 
 
 def chat_settings(conn: sqlite3.Connection, chat_id: int) -> tuple[str, str]:
@@ -335,12 +427,7 @@ def record_message(
 
     words: the swear words themselves, for "most frequent swears"; nothing else of the text is kept.
     """
-    for word in words:
-        conn.execute(
-            """INSERT INTO swear_words (chat_id, user_id, word, count) VALUES (?, ?, ?, 1)
-               ON CONFLICT (chat_id, user_id, word) DO UPDATE SET count = count + 1""",
-            (chat_id, user_id, word),
-        )
+    store_swear_words(conn, chat_id, user_id, words)
     day, week = now.date().isoformat(), week_key(now.date())
     row = conn.execute("SELECT messages FROM members WHERE chat_id = ? AND user_id = ?", (chat_id, user_id)).fetchone()
     before = row[0] if row else 0
@@ -397,6 +484,25 @@ def record_message(
                     text += f" Предыдущий Хокаге: {esc(holder[0])}."
                 out.append(text)
     return out
+
+
+def store_swear_words(conn: sqlite3.Connection, chat_id: int, user_id: int, words: list[str]) -> None:
+    """Count the words for "most frequent swears", within limits: made-up words must not grow the database forever."""
+    distinct: set[str] = set()
+    for word in words:
+        if len(word) > MAX_WORD_LEN or (word not in distinct and len(distinct) >= MAX_WORDS_PER_MESSAGE):
+            continue
+        distinct.add(word)
+        key = (chat_id, user_id, word)
+        if conn.execute(
+            "UPDATE swear_words SET count = count + 1 WHERE chat_id = ? AND user_id = ? AND word = ?", key
+        ).rowcount:
+            continue
+        known = conn.execute(
+            "SELECT COUNT(*) FROM swear_words WHERE chat_id = ? AND user_id = ?", (chat_id, user_id)
+        ).fetchone()[0]
+        if known < MAX_WORDS_PER_MEMBER:
+            conn.execute("INSERT INTO swear_words (chat_id, user_id, word, count) VALUES (?, ?, ?, 1)", key)
 
 
 def title_of(conn: sqlite3.Connection, chat_id: int, user_id: int, messages: int) -> tuple[str, str]:
@@ -655,11 +761,19 @@ def actor(update: Update) -> tuple[int, str] | None:
     return None
 
 
+def chat_allowed(chat_id: int) -> bool:
+    return not ALLOWED_CHATS or chat_id in ALLOWED_CHATS
+
+
 async def on_message(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     who = actor(update)
     if not who:
         return
     message, chat = update.effective_message, update.effective_chat
+    if not chat_allowed(chat.id):
+        with contextlib.suppress(TelegramError):
+            await context.bot.leave_chat(chat.id)
+        return
     words = swear_words(message.text) + swear_words(message.caption)
     username = message.from_user.username if message.from_user and not message.sender_chat else None
     with db() as conn:
@@ -692,6 +806,36 @@ async def reply(update: Update, text: str, **kwargs) -> None:
     await update.effective_message.reply_text(text, parse_mode=ParseMode.HTML, **kwargs)
 
 
+_command_times: dict[tuple[int, int], list[float]] = {}
+
+
+def command_allowed(chat_id: int, sender_id: int, now: float | None = None) -> bool:
+    """At most COMMAND_LIMIT commands per sender per chat in COMMAND_WINDOW seconds."""
+    now = time.monotonic() if now is None else now
+    if len(_command_times) > 10_000:  # forget senders who have been quiet for a while
+        for key in [k for k, times in _command_times.items() if now - times[-1] >= COMMAND_WINDOW]:
+            del _command_times[key]
+    recent = [t for t in _command_times.get((chat_id, sender_id), ()) if now - t < COMMAND_WINDOW]
+    allowed = len(recent) < COMMAND_LIMIT
+    if allowed:
+        recent.append(now)
+    _command_times[(chat_id, sender_id)] = recent or [now]
+    return allowed
+
+
+def throttled(handler):
+    """Commands over the limit are ignored silently, so one member can't make the bot flood the chat."""
+
+    @functools.wraps(handler)
+    async def wrapper(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+        message = update.effective_message
+        sender = message.sender_chat or message.from_user
+        if command_allowed(update.effective_chat.id, sender.id if sender else 0):
+            await handler(update, context)
+
+    return wrapper
+
+
 async def help_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     if not is_group(update):
         add = InlineKeyboardMarkup(
@@ -719,7 +863,7 @@ async def stats_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     if picked:  # a name picked from the mention list, for people without a username
         who = (picked.id, "")
     elif context.args:
-        query = " ".join(context.args)
+        query = " ".join(context.args)[:MAX_QUERY_LEN]
         with db() as conn:
             found = find_members(conn, chat.id, query)
         if not found:
@@ -773,6 +917,37 @@ async def settings_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE) -> No
     await reply(update, text, reply_markup=markup)
 
 
+FORGET_ASK = "🗑 Удалить всю вашу статистику в этом чате (сообщения, маты, ранг)? Это необратимо."
+FORGET_DONE = "🗑 Статистика удалена. Новые сообщения я снова начну считать с нуля."
+FORGET_ANONYMOUS = "Удалить можно только свою статистику, а когда вы пишете анонимно, я не вижу, кто вы."
+FORGET_NOT_YOURS = "Эта кнопка не для вас: свою статистику удаляют через /forget."
+
+
+async def forget_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    if not is_group(update):
+        await reply(update, PRIVATE_HELP)
+        return
+    message = update.effective_message
+    user = message.from_user
+    if message.sender_chat or not user or user.is_bot:
+        await reply(update, FORGET_ANONYMOUS)
+        return
+    button = InlineKeyboardButton("🗑 Да, удалить", callback_data=f"f:{user.id}")
+    await reply(update, FORGET_ASK, reply_markup=InlineKeyboardMarkup([[button]]))
+
+
+async def forget_button(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    query = update.callback_query
+    if not query.message or query.data != f"f:{query.from_user.id}":  # only the member who asked can confirm
+        await query.answer(FORGET_NOT_YOURS, show_alert=True)
+        return
+    with db() as conn:
+        forget_member(conn, query.message.chat.id, query.from_user.id)
+    await query.answer("Удалил ✅")
+    with contextlib.suppress(TelegramError):
+        await query.edit_message_text(FORGET_DONE)
+
+
 NOT_ADMIN = (
     "Менять настройки могут только админы группы.\n\n"
     "Если вы админ и пишете анонимно, Telegram скрывает это от меня: "
@@ -795,6 +970,9 @@ async def settings_button(update: Update, context: ContextTypes.DEFAULT_TYPE) ->
         await query.answer()
         return
     _, key, value = parts
+    if not query.message:
+        await query.answer()
+        return
     chat_id = query.message.chat.id
     if not await is_admin(context.bot, chat_id, query.from_user.id):
         await query.answer(NOT_ADMIN, show_alert=True)
@@ -816,6 +994,14 @@ async def membership(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None
     gone = (ChatMemberStatus.LEFT, ChatMemberStatus.BANNED)
     joined = change.old_chat_member.status in gone and change.new_chat_member.status not in gone
     is_admin_now = change.new_chat_member.status in (ChatMemberStatus.ADMINISTRATOR, ChatMemberStatus.OWNER)
+    if change.new_chat_member.status in gone:
+        with db() as conn:  # the stats stay for RETENTION_DAYS in case the bot is added back
+            mark_left(conn, chat.id, dt.datetime.now(TZ).date())
+        return
+    if not chat_allowed(chat.id):
+        with contextlib.suppress(TelegramError):
+            await context.bot.leave_chat(chat.id)
+        return
     with db() as conn:
         remember_chat(conn, chat.id, chat.title)
     if joined:
@@ -833,13 +1019,13 @@ async def migrate_chat(update: Update, context: ContextTypes.DEFAULT_TYPE) -> No
     else:
         old, new = message.migrate_from_chat_id, message.chat_id
     with db() as conn:
-        for table in ("members", "weekly", "daily", "chats"):
-            conn.execute(f"UPDATE OR IGNORE {table} SET chat_id = ? WHERE chat_id = ?", (new, old))
+        move_chat(conn, old, new)
 
 
 async def tick(context: ContextTypes.DEFAULT_TYPE) -> None:
     now = dt.datetime.now(TZ)
     with db() as conn:
+        purge_left_chats(conn, now.date())
         reports = due_reports(conn, now)
     for chat_id, text in reports:
         with contextlib.suppress(TelegramError):
@@ -853,12 +1039,56 @@ async def post_init(app: Application) -> None:
     await app.bot.set_my_commands([BotCommand("start", "Что я умею")], scope=BotCommandScopeAllPrivateChats())
 
 
-def init_sentry() -> bool:
-    """Error reporting is on only when SENTRY_DSN is set; log errors reach Sentry through its logging integration."""
+async def on_error(update: object, context: ContextTypes.DEFAULT_TYPE) -> None:
+    """Log a failed update by its ids only: the update itself holds message texts and names."""
+    chat = getattr(update, "effective_chat", None)
+    log.error(
+        "Error handling update %s in chat %s",
+        getattr(update, "update_id", None),
+        getattr(chat, "id", None),
+        exc_info=context.error,
+    )
+    sentry_sdk.capture_exception(context.error)  # sentry-sdk 3 makes no events from error logs by default
+
+
+_TOKEN_IN_URL = re.compile(r"bot\d+:[\w-]+")
+
+
+def scrub(value, token: str = ""):
+    """The same value with the bot token cut out of every string in it."""
+    if isinstance(value, str):
+        if token:
+            value = value.replace(token, "[token]")
+        return _TOKEN_IN_URL.sub("bot[token]", value)
+    if isinstance(value, dict):
+        return {k: scrub(v, token) for k, v in value.items()}
+    if isinstance(value, (list, tuple)):
+        return [scrub(v, token) for v in value]
+    return value
+
+
+def scrub_event(event, hint=None):
+    """Sentry before_send / before_breadcrumb: no bot token leaves the process, wherever it hides."""
+    return scrub(event, os.environ.get("TELEGRAM_BOT_TOKEN", "").strip())
+
+
+def init_sentry(**options) -> bool:
+    """Error reporting is on only when SENTRY_DSN is set; on_error and uncaught exceptions reach Sentry.
+
+    The bot token is in every Bot API URL (api.telegram.org/bot<TOKEN>/...), so httpx is not instrumented at all,
+    and stack frame variables (updates with message texts and names) and user info are not collected.
+    """
     dsn = os.environ.get("SENTRY_DSN", "").strip()
     if not dsn:
         return False
-    sentry_sdk.init(dsn=dsn)
+    sentry_sdk.init(
+        dsn=dsn,
+        disabled_integrations=[HttpxIntegration],
+        data_collection={"user_info": False, "stack_frame_variables": False, "http_bodies": []},
+        before_send=scrub_event,
+        before_breadcrumb=scrub_event,
+        **options,
+    )
     return True
 
 
@@ -866,16 +1096,19 @@ def main() -> None:
     init_sentry()
     connect().close()
     app = Application.builder().token(os.environ["TELEGRAM_BOT_TOKEN"]).post_init(post_init).build()
-    app.add_handler(CommandHandler(["start", "help"], help_cmd))
-    app.add_handler(CommandHandler("stats", stats_cmd))
-    app.add_handler(CommandHandler("top", top_cmd))
-    app.add_handler(CommandHandler("mat", mat_cmd))
-    app.add_handler(CommandHandler("chat", chat_cmd))
-    app.add_handler(CommandHandler("settings", settings_cmd))
+    app.add_handler(CommandHandler(["start", "help"], throttled(help_cmd)))
+    app.add_handler(CommandHandler("stats", throttled(stats_cmd)))
+    app.add_handler(CommandHandler("top", throttled(top_cmd)))
+    app.add_handler(CommandHandler("mat", throttled(mat_cmd)))
+    app.add_handler(CommandHandler("chat", throttled(chat_cmd)))
+    app.add_handler(CommandHandler("settings", throttled(settings_cmd)))
+    app.add_handler(CommandHandler("forget", throttled(forget_cmd)))
     app.add_handler(CallbackQueryHandler(settings_button, pattern=r"^s:"))
+    app.add_handler(CallbackQueryHandler(forget_button, pattern=r"^f:"))
     app.add_handler(ChatMemberHandler(membership, ChatMemberHandler.MY_CHAT_MEMBER))
     app.add_handler(MessageHandler(filters.StatusUpdate.MIGRATE, migrate_chat))
     app.add_handler(MessageHandler(filters.ChatType.GROUPS & ~filters.COMMAND & ~filters.StatusUpdate.ALL, on_message))
+    app.add_error_handler(on_error)
     app.job_queue.run_repeating(tick, interval=60, first=5)
     app.run_polling(allowed_updates=["message", "callback_query", "my_chat_member"])
 
